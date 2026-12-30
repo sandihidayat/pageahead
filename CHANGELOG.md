@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.0 — 2026-12-31
+
+Downloaded-chapter list and safer offline navigation, confirmed working
+on-device.
+
+- Next button is greyed out when there is no next chapter, or when offline
+  and it is not downloaded. Tapping the site's own link to such a page keeps
+  you where you are instead of landing on "webpage not available".
+- New List button in the reader shows every downloaded chapter, so you can
+  jump straight to one instead of tapping Prev repeatedly.
+- Prev/Next fall back to the nearest downloaded chapter when a page has no
+  link, instead of reporting "no previous chapter link found".
+
 ## v0.2.0 — 2026-12-31
 
 Cloudflare and navigation fixes, confirmed working on-device.

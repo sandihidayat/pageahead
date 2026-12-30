@@ -1,5 +1,8 @@
 /*
  * Changelog
+ * 0.3.0  Downloaded-chapter list. Next is disabled when it cannot open anything.
+ *        Offline taps no longer leave the current page. Prev/Next fall back to
+ *        the nearest downloaded chapter.
  * 0.2.0  Fix blank page and no-download after Cloudflare (redirect loop, frame
  *        hijack, stale page polls). Folders are named by title and created only
  *        after a page really loads. Two-row reader toolbar, URL keyboard fix,
@@ -112,6 +115,8 @@ public class MainActivity extends Activity {
     LinearLayout queuePanel;
     TextView queueText;
     FrameLayout stack;
+    Button prevBtn;
+    Button nextBtn;
     Button pauseBtn;
     WebView reader;
     WebView loader;
@@ -224,7 +229,8 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(label);
         b.setTextColor(fg);
-        b.setTextSize(14);
+        b.setTextSize(13);
+        b.setMaxLines(1);
         b.setAllCaps(false);
         b.setBackground(rounded(bg, 10));
         b.setPadding(dp(10), dp(8), dp(10), dp(8));
@@ -321,29 +327,34 @@ public class MainActivity extends Activity {
             public void onClick(View v) { showLibrary(); }
         });
         bar.addView(lib, weighted(0));
-        Button prev = button("\u2039 Prev", CARD2, TEXT);
-        prev.setOnClickListener(new View.OnClickListener() {
+        prevBtn = button("\u2039 Prev", CARD2, TEXT);
+        prevBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                if (!currentPrev.isEmpty()) openUrl(currentPrev, false);
-                else toast("No previous chapter link found");
+                String u = prevTarget();
+                if (!u.isEmpty()) openUrl(u, false);
             }
         });
-        bar.addView(prev, weighted(6));
-        Button next = button("Next \u203a", ACCENT, Color.WHITE);
-        next.setOnClickListener(new View.OnClickListener() {
+        bar.addView(prevBtn, weighted(4));
+        nextBtn = button("Next \u203a", ACCENT, Color.WHITE);
+        nextBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                if (!currentNext.isEmpty()) openUrl(currentNext, false);
-                else toast("No next chapter link found yet");
+                String u = nextTarget();
+                if (!u.isEmpty()) openUrl(u, false);
             }
         });
-        bar.addView(next, weighted(6));
+        bar.addView(nextBtn, weighted(4));
+        Button list = button("List", CARD2, TEXT);
+        list.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showChapterList(); }
+        });
+        bar.addView(list, weighted(4));
         Button refresh = button("Reload", CARD2, TEXT);
         refresh.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 if (!currentUrl.isEmpty()) openUrl(currentUrl, true);
             }
         });
-        bar.addView(refresh, weighted(6));
+        bar.addView(refresh, weighted(4));
         head.addView(bar);
         readerView.addView(head);
 
@@ -695,6 +706,10 @@ public class MainActivity extends Activity {
             card.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
                     String lastUrl = t.meta.optString("lastUrl", "");
+                    if (!online() && pageEntry(t, lastUrl) == null) {
+                        List<String> saved = downloaded(t);
+                        if (!saved.isEmpty()) lastUrl = saved.get(saved.size() - 1);
+                    }
                     if (!lastUrl.isEmpty()) openUrl(lastUrl, false);
                 }
             });
@@ -873,15 +888,95 @@ public class MainActivity extends Activity {
 
     // -------------------------------------------------------------- reader
 
+    /** Keys of the downloaded chapters of a title, in chapter order. */
+    List<String> downloaded(final Title t) {
+        List<String> out = new ArrayList<String>();
+        if (t == null) return out;
+        Iterator<String> keys = t.index.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            if (pageEntry(t, k) != null) out.add(k);
+        }
+        Collections.sort(out, new Comparator<String>() {
+            public int compare(String a, String b) {
+                return Double.compare(chapterNum(Urls.chapter(a)), chapterNum(Urls.chapter(b)));
+            }
+        });
+        return out;
+    }
+
+    /** Closest downloaded chapter before (dir -1) or after (dir 1) the current one. */
+    String nearest(int dir) {
+        double here = chapterNum(Urls.chapter(currentUrl));
+        if (here < 0) return "";
+        String best = "";
+        for (String k : downloaded(cur)) {
+            double n = chapterNum(Urls.chapter(k));
+            if (dir > 0 && n > here) return k;
+            if (dir < 0 && n >= 0 && n < here) best = k;
+        }
+        return best;
+    }
+
+    /** The site's link if it can be opened now, else the nearest saved chapter, else "". */
+    String target(String link, int dir) {
+        if (!link.isEmpty() && (pageEntry(cur, link) != null || online())) return link;
+        return nearest(dir);
+    }
+
+    String nextTarget() { return target(currentNext, 1); }
+
+    String prevTarget() { return target(currentPrev, -1); }
+
+    void updateNav() {
+        if (nextBtn == null) return;
+        setUsable(nextBtn, !nextTarget().isEmpty());
+        setUsable(prevBtn, !prevTarget().isEmpty());
+    }
+
+    void setUsable(Button b, boolean on) {
+        b.setEnabled(on);
+        b.setAlpha(on ? 1f : 0.35f);
+    }
+
+    void showChapterList() {
+        final List<String> keys = downloaded(cur);
+        if (keys.isEmpty()) { toast("No downloaded chapters yet"); return; }
+        String[] names = new String[keys.size()];
+        int checked = -1;
+        for (int i = 0; i < names.length; i++) {
+            String label = Urls.chapter(keys.get(i));
+            names[i] = label == null ? "Page " + (i + 1) : "Chapter " + label;
+            if (keys.get(i).equals(Urls.key(currentUrl))) checked = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Downloaded (" + names.length + ")")
+                .setSingleChoiceItems(names, checked, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        d.dismiss();
+                        openUrl(keys.get(which), false);
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
     /** A URL the user pasted or shared. */
     void enterUrl(String url) {
         failed.clear();
-        openUrl(url, false);
-        userEntered = true;
+        if (openUrl(url, false)) userEntered = true;
     }
 
-    void openUrl(String url, boolean forceLive) {
-        if (Urls.parse(url) == null) return;
+    /** Returns false, leaving the current page, when the URL cannot be opened now. */
+    boolean openUrl(String url, boolean forceLive) {
+        if (Urls.parse(url) == null) return false;
+        if (!online()) {
+            if (pageEntry(findTitle(url), url) == null) {
+                toast("Offline: that page is not downloaded");
+                return false;
+            }
+            forceLive = false; // Reload while offline shows the saved copy
+        }
         readerPollToken++;              // forget polls belonging to the old page
         reader.stopLoading();
         returnAfterVerify = "";
@@ -906,6 +1001,7 @@ public class MainActivity extends Activity {
             reader.loadUrl(url);
         }
         updateStatus();
+        return true;
     }
 
     void switchTitle(Title t) {
@@ -1004,6 +1100,10 @@ public class MainActivity extends Activity {
             if (!isRedirect(request) && pageEntry(findTitle(u), u) != null
                     && !Urls.key(u).equals(Urls.key(currentUrl))) {
                 openUrl(u, false);      // downloaded: open the saved copy
+                return true;
+            }
+            if (!online() && !isRedirect(request)) {
+                toast("Offline: that page is not downloaded");
                 return true;
             }
             return false;               // let the WebView keep POSTs and redirects
@@ -1199,7 +1299,8 @@ public class MainActivity extends Activity {
             Network n = cm.getActiveNetwork();
             if (n == null) return false;
             NetworkCapabilities caps = cm.getNetworkCapabilities(n);
-            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
         } catch (Exception e) {
             return false;
         }
@@ -1383,6 +1484,7 @@ public class MainActivity extends Activity {
 
     void updateStatus() {
         if (statusBar == null) return;
+        updateNav();
         pauseBtn.setText(paused ? "Resume downloads"
                 : !failed.isEmpty() ? "Retry downloads" : "Pause downloads");
         String[] frontier = {"", ""};
@@ -1516,8 +1618,22 @@ public class MainActivity extends Activity {
         }
     }
 
+    final Runnable navTick = new Runnable() {
+        public void run() {
+            updateNav();
+            handler.postDelayed(this, 2000);
+        }
+    };
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        handler.post(navTick);
+    }
+
     @Override
     protected void onPause() {
+        handler.removeCallbacks(navTick);
         super.onPause();
         CookieManager.getInstance().flush();
         if (cur != null) saveTitle(cur);

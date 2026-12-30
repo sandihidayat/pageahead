@@ -1,5 +1,6 @@
 <!--
 Changelog
+0.3.0  Downloaded-chapter list, Next disabled when unavailable, offline taps stay put.
 0.2.0  Cloudflare and navigation fixes, title-named folders, layout, Reset site check.
 0.1.0  First release.
 -->
@@ -16,6 +17,7 @@ own Next/Prev buttons keep working offline through downloaded chapters.
 - Chapters are saved as `.mht` web archives, one per chapter, in the app's
   library folder (`Android/data/app.pageahead/files/library/<title name>/`),
   with `meta.json` / `index.json` mapping URLs to files.
+- "List" in the reader shows every downloaded chapter; tap one to jump to it.
 - Download status bar shows the chapter and image progress; tap it for the
   queue dropdown and pause/resume.
 - Settings: chapters ahead (0 to 20), Wi-Fi-only downloads, delete chapters
