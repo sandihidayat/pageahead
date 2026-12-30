@@ -1,3 +1,11 @@
+/*
+ * Changelog
+ * 0.2.0  Fix blank page and no-download after Cloudflare (redirect loop, frame
+ *        hijack, stale page polls). Folders are named by title and created only
+ *        after a page really loads. Two-row reader toolbar, URL keyboard fix,
+ *        cached library, "Reset site check". Desktop user agent removed.
+ * 0.1.0  First release.
+ */
 package app.pageahead;
 
 import android.app.Activity;
@@ -19,10 +27,21 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.DialogInterface;
+import android.graphics.Bitmap;
+import android.text.TextUtils;
+import android.view.KeyEvent;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebStorage;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -36,6 +55,7 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -48,6 +68,8 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -71,10 +93,6 @@ public class MainActivity extends Activity {
     static final int GREEN = 0xFF3ECF7A;
     static final int RED = 0xFFFF5A5A;
 
-    static final String DESKTOP_UA =
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                    + "Chrome/126.0.0.0 Safari/537.36";
-
     final Handler handler = new Handler(Looper.getMainLooper());
     SharedPreferences prefs;
 
@@ -82,7 +100,6 @@ public class MainActivity extends Activity {
     int pagesAhead = 5;
     boolean wifiOnly = false;
     boolean deleteBehind = false;
-    boolean desktopUa = false;
 
     // views
     FrameLayout root;
@@ -94,37 +111,49 @@ public class MainActivity extends Activity {
     TextView statusBar;
     LinearLayout queuePanel;
     TextView queueText;
+    FrameLayout stack;
     Button pauseBtn;
     WebView reader;
     WebView loader;
 
-    // current title / page
+    // current title / page. cur stays null until a page has really loaded.
     Title cur;
     String currentUrl = "";
     String currentNext = "";
     String currentPrev = "";
     boolean currentIsLocal = false;
+    boolean userEntered = false;   // URL was pasted or shared: it gets a folder
+    boolean initialLoad = false;   // allow the site to redirect the first load
+    boolean readerFailed = false;
+    int readerHttpError = 0;       // 403/429/503: a challenge, or a real error
+    int loaderHttpError = 0;
 
     // prefetch state
     boolean downloading = false;
+    boolean saving = false;
     boolean paused = false;
     boolean verifyNeeded = false;
     String downloadingUrl = "";
     String verifyUrl = "";
     String returnAfterVerify = "";
     String guessFromUrl = "";
+    final Set<String> failed = new HashSet<String>();
     int dlImgs = 0;
     int dlImgsDone = 0;
     String statusNote = "";
     int readerPollToken = 0;
     int loaderPollToken = 0;
 
+    List<Title> titles;
+
     static class Title {
         File dir;
         JSONObject meta = new JSONObject();
-        JSONObject index = new JSONObject(); // url -> page object
+        JSONObject index = new JSONObject(); // Urls.key(url) -> page object
+        int count;
+        long bytes;
         String title() { return meta.optString("title", dir.getName()); }
-        String prefix() { return meta.optString("prefix", ""); }
+        String series() { return meta.optString("series", ""); }
     }
 
     @Override
@@ -134,12 +163,12 @@ public class MainActivity extends Activity {
         pagesAhead = prefs.getInt("pagesAhead", 5);
         wifiOnly = prefs.getBoolean("wifiOnly", false);
         deleteBehind = prefs.getBoolean("deleteBehind", false);
-        desktopUa = prefs.getBoolean("desktopUa", false);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         buildLibrary();
         buildReader();
+        loadLibrary();
         root.addView(libraryView);
         root.addView(readerView);
         readerView.setVisibility(View.GONE);
@@ -166,7 +195,8 @@ public class MainActivity extends Activity {
         }
         if (shared != null) {
             Matcher m = Pattern.compile("https?://[^\\s]+").matcher(shared);
-            if (m.find()) openUrl(m.group(), false);
+            if (m.find()) enterUrl(m.group());
+            intent.setAction(Intent.ACTION_MAIN); // do not reopen on recreate
         }
     }
 
@@ -197,7 +227,9 @@ public class MainActivity extends Activity {
         b.setTextSize(14);
         b.setAllCaps(false);
         b.setBackground(rounded(bg, 10));
-        b.setPadding(dp(14), dp(8), dp(14), dp(8));
+        b.setPadding(dp(10), dp(8), dp(10), dp(8));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
         return b;
     }
 
@@ -212,29 +244,39 @@ public class MainActivity extends Activity {
         sub.setPadding(0, dp(2), 0, dp(14));
         libraryView.addView(sub);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
         urlInput = new EditText(this);
         urlInput.setHint("Paste a title or chapter URL");
         urlInput.setHintTextColor(MUTED);
         urlInput.setTextColor(TEXT);
+        urlInput.setTextSize(15);
         urlInput.setSingleLine(true);
-        urlInput.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
+        urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        urlInput.setImeOptions(EditorInfo.IME_ACTION_GO);
         urlInput.setBackground(rounded(CARD, 10));
-        urlInput.setPadding(dp(12), dp(10), dp(12), dp(10));
-        row.addView(urlInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button open = button("Open", ACCENT, Color.WHITE);
-        LinearLayout.LayoutParams op = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        op.leftMargin = dp(8);
-        row.addView(open, op);
-        open.setOnClickListener(v -> {
-            String u = urlInput.getText().toString().trim();
-            if (u.isEmpty()) { toast("Paste a URL first"); return; }
-            if (!u.startsWith("http")) u = "https://" + u;
-            urlInput.setText("");
-            openUrl(u, false);
+        urlInput.setPadding(dp(12), dp(12), dp(12), dp(12));
+        urlInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            public boolean onEditorAction(TextView v, int id, KeyEvent e) {
+                if (e != null && e.getAction() != KeyEvent.ACTION_DOWN) return true;
+                submitInput();
+                return true;
+            }
         });
+        libraryView.addView(urlInput, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(8), 0, 0);
+        Button paste = button("Paste", CARD2, TEXT);
+        paste.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { pasteUrl(); }
+        });
+        row.addView(paste, weighted(0));
+        Button open = button("Open", ACCENT, Color.WHITE);
+        open.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { submitInput(); }
+        });
+        row.addView(open, weighted(8));
         libraryView.addView(row);
 
         LinearLayout row2 = new LinearLayout(this);
@@ -243,7 +285,9 @@ public class MainActivity extends Activity {
         TextView libLabel = text("Library", 16, TEXT, true);
         row2.addView(libLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button settings = button("Settings", CARD2, TEXT);
-        settings.setOnClickListener(v -> showSettings());
+        settings.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showSettings(); }
+        });
         row2.addView(settings);
         libraryView.addView(row2);
 
@@ -259,60 +303,66 @@ public class MainActivity extends Activity {
         readerView = new LinearLayout(this);
         readerView.setOrientation(LinearLayout.VERTICAL);
 
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.VERTICAL);
+        head.setPadding(dp(8), dp(6), dp(8), dp(6));
+        head.setBackgroundColor(CARD);
+        readerTitle = text("", 15, TEXT, true);
+        readerTitle.setMaxLines(2);
+        readerTitle.setEllipsize(TextUtils.TruncateAt.END);
+        readerTitle.setPadding(dp(4), 0, dp(4), dp(6));
+        head.addView(readerTitle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(8), dp(6), dp(8), dp(6));
-        bar.setBackgroundColor(CARD);
-
         Button lib = button("Library", CARD2, TEXT);
-        lib.setOnClickListener(v -> showLibrary());
-        bar.addView(lib);
-
-        readerTitle = text("", 14, TEXT, true);
-        readerTitle.setSingleLine(true);
-        readerTitle.setPadding(dp(10), 0, dp(6), 0);
-        bar.addView(readerTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button prev = button("‹ Prev", CARD2, TEXT);
-        prev.setOnClickListener(v -> {
-            if (!currentPrev.isEmpty()) openUrl(currentPrev, false);
-            else toast("No previous chapter link found");
+        lib.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showLibrary(); }
         });
-        bar.addView(prev);
-        Button next = button("Next ›", ACCENT, Color.WHITE);
-        LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        np.leftMargin = dp(6);
-        bar.addView(next, np);
-        next.setOnClickListener(v -> {
-            if (!currentNext.isEmpty()) openUrl(currentNext, false);
-            else toast("No next chapter link found yet");
+        bar.addView(lib, weighted(0));
+        Button prev = button("\u2039 Prev", CARD2, TEXT);
+        prev.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!currentPrev.isEmpty()) openUrl(currentPrev, false);
+                else toast("No previous chapter link found");
+            }
         });
-        Button refresh = button("↻", CARD2, TEXT);
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rp.leftMargin = dp(6);
-        bar.addView(refresh, rp);
-        refresh.setOnClickListener(v -> {
-            if (!currentUrl.isEmpty()) openUrl(currentUrl, true);
+        bar.addView(prev, weighted(6));
+        Button next = button("Next \u203a", ACCENT, Color.WHITE);
+        next.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!currentNext.isEmpty()) openUrl(currentNext, false);
+                else toast("No next chapter link found yet");
+            }
         });
-        readerView.addView(bar);
+        bar.addView(next, weighted(6));
+        Button refresh = button("Reload", CARD2, TEXT);
+        refresh.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!currentUrl.isEmpty()) openUrl(currentUrl, true);
+            }
+        });
+        bar.addView(refresh, weighted(6));
+        head.addView(bar);
+        readerView.addView(head);
 
         statusBar = text("", 13, TEXT, false);
         statusBar.setPadding(dp(12), dp(7), dp(12), dp(7));
         statusBar.setBackgroundColor(0xFF1A2A1E);
-        statusBar.setOnClickListener(v -> {
-            if (verifyNeeded) {
-                // Bring the challenge into the visible reader to verify manually,
-                // then return to the chapter that was being read.
-                verifyNeeded = false;
-                returnAfterVerify = currentUrl;
-                openUrl(verifyUrl, true);
-            } else {
-                queuePanel.setVisibility(
-                        queuePanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
-                updateStatus();
+        statusBar.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (verifyNeeded) {
+                    // Show the challenge in the visible reader, then come back.
+                    verifyNeeded = false;
+                    String back = currentUrl;
+                    openUrl(verifyUrl, true);
+                    returnAfterVerify = back;
+                } else {
+                    queuePanel.setVisibility(queuePanel.getVisibility() == View.VISIBLE
+                            ? View.GONE : View.VISIBLE);
+                    updateStatus();
+                }
             }
         });
         readerView.addView(statusBar);
@@ -329,14 +379,67 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         pp.topMargin = dp(8);
         queuePanel.addView(pauseBtn, pp);
-        pauseBtn.setOnClickListener(v -> {
-            paused = !paused;
-            if (!paused) ensurePrefetch();
-            updateStatus();
+        pauseBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!paused && !failed.isEmpty()) {   // button reads "Retry downloads"
+                    failed.clear();
+                    statusNote = "";
+                } else {
+                    paused = !paused;
+                }
+                if (!paused) ensurePrefetch();
+                updateStatus();
+            }
         });
+        Button reset = button("Reset site check", CARD2, TEXT);
+        reset.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { confirmReset(); }
+        });
+        queuePanel.addView(reset, pp);
         readerView.addView(queuePanel);
 
-        FrameLayout stack = new FrameLayout(this);
+        stack = new FrameLayout(this);
+        makeWebViews();
+        readerView.addView(stack, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    }
+
+    LinearLayout.LayoutParams weighted(int leftDp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        p.leftMargin = dp(leftDp);
+        return p;
+    }
+
+    void submitInput() {
+        String u = urlInput.getText().toString().trim();
+        if (u.isEmpty()) { toast("Paste a URL first"); return; }
+        Matcher m = Pattern.compile("https?://[^\\s]+").matcher(u);
+        if (m.find()) u = m.group();
+        else u = "https://" + u;
+        if (Urls.parse(u) == null) { toast("That is not a valid URL"); return; }
+        urlInput.setText("");
+        hideKeyboard();
+        enterUrl(u);
+    }
+
+    void pasteUrl() {
+        ClipboardManager cb = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        ClipData d = cb.getPrimaryClip();
+        if (d == null || d.getItemCount() == 0) { toast("Clipboard is empty"); return; }
+        CharSequence t = d.getItemAt(0).coerceToText(this);
+        urlInput.setText(t == null ? "" : t.toString().trim());
+        urlInput.setSelection(urlInput.length());
+    }
+
+    void hideKeyboard() {
+        android.view.inputmethod.InputMethodManager im =
+                (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        im.hideSoftInputFromWindow(urlInput.getWindowToken(), 0);
+        urlInput.clearFocus();
+    }
+
+    void makeWebViews() {
         loader = makeWebView(true);
         loader.setAlpha(0f);
         stack.addView(loader, new FrameLayout.LayoutParams(
@@ -344,8 +447,36 @@ public class MainActivity extends Activity {
         reader = makeWebView(false);
         stack.addView(reader, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        readerView.addView(stack, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    }
+
+    void confirmReset() {
+        new AlertDialog.Builder(this)
+                .setTitle("Reset site check?")
+                .setMessage("Use this when verification keeps failing or the page stays blank. "
+                        + "It clears cookies and cache for all sites in PageAhead. "
+                        + "Downloaded chapters are kept.")
+                .setPositiveButton("Reset", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { resetWeb(); }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    void resetWeb() {
+        stopDownload();
+        readerPollToken++;
+        verifyNeeded = false;
+        returnAfterVerify = "";
+        failed.clear();
+        CookieManager.getInstance().removeAllCookies(null);
+        CookieManager.getInstance().flush();
+        WebStorage.getInstance().deleteAllData();
+        reader.clearCache(true);
+        stack.removeAllViews();
+        reader.destroy();
+        loader.destroy();
+        makeWebViews();
+        if (!currentUrl.isEmpty()) openUrl(currentUrl, true);
     }
 
     WebView makeWebView(boolean isLoader) {
@@ -363,21 +494,13 @@ public class MainActivity extends Activity {
         s.setSupportMultipleWindows(false);
         s.setJavaScriptCanOpenWindowsAutomatically(false);
         s.setMediaPlaybackRequiresUserGesture(true);
-        if (desktopUa) s.setUserAgentString(DESKTOP_UA);
+        // The default user agent is left alone: changing it breaks challenges.
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(w, true);
         w.setWebChromeClient(new WebChromeClient());
         w.setWebViewClient(isLoader ? new LoaderClient() : new ReaderClient());
         return w;
-    }
-
-    void applyUserAgent() {
-        String ua = desktopUa ? DESKTOP_UA : null;
-        // null restores the default WebView UA; both views must match so a
-        // Cloudflare clearance earned in one is accepted by the other.
-        reader.getSettings().setUserAgentString(ua);
-        loader.getSettings().setUserAgentString(ua);
     }
 
     // ------------------------------------------------------------- storage
@@ -413,12 +536,21 @@ public class MainActivity extends Activity {
         String meta = readFile(new File(dir, "meta.json"));
         String index = readFile(new File(dir, "index.json"));
         try { if (meta != null) t.meta = new JSONObject(meta); } catch (Exception ignored) { }
-        try { if (index != null) t.index = new JSONObject(index); } catch (Exception ignored) { }
+        try {
+            if (index != null) {
+                JSONObject old = new JSONObject(index);
+                Iterator<String> keys = old.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    t.index.put(Urls.key(k), old.get(k));
+                }
+            }
+        } catch (Exception ignored) { }
         return t;
     }
 
     void saveTitle(Title t) {
-        if (t == null) return;
+        if (t == null || !t.dir.isDirectory()) return;
         try {
             t.meta.put("updated", System.currentTimeMillis());
             writeFile(new File(t.dir, "meta.json"), t.meta.toString());
@@ -426,15 +558,85 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) { }
     }
 
-    List<Title> allTitles() {
-        List<Title> out = new ArrayList<>();
+    /** Reads the library once; also upgrades 0.1.0 folders. */
+    void loadLibrary() {
+        titles = new ArrayList<Title>();
         File[] dirs = libraryRoot().listFiles();
-        if (dirs != null) {
-            for (File d : dirs) if (d.isDirectory()) out.add(loadTitle(d));
+        if (dirs == null) return;
+        for (File d : dirs) {
+            if (!d.isDirectory()) continue;
+            Title t = loadTitle(d);
+            recount(t);
+            if (t.series().isEmpty()) {
+                // 0.1.0 also made folders for ad and challenge frames. Those hold nothing.
+                if (t.count == 0) { deleteRecursive(d); continue; }
+                try { t.meta.put("series", Urls.seriesKey(t.meta.optString("prefix", ""))); }
+                catch (Exception ignored) { }
+                renameFolder(t, t.title());
+                saveTitle(t);
+            }
+            titles.add(t);
         }
-        Collections.sort(out, (a, b) -> Long.compare(
-                b.meta.optLong("updated", 0), a.meta.optLong("updated", 0)));
-        return out;
+    }
+
+    File freeDir(String title) {
+        String base = Urls.folderName(title);
+        File d = new File(libraryRoot(), base);
+        for (int i = 2; d.exists(); i++) d = new File(libraryRoot(), base + " (" + i + ")");
+        return d;
+    }
+
+    void renameFolder(Title t, String title) {
+        if (Urls.folderName(title).equals(t.dir.getName())) return;
+        File dest = freeDir(title);
+        if (t.dir.renameTo(dest)) t.dir = dest;
+    }
+
+    Title findTitle(String url) {
+        String series = Urls.seriesKey(url);
+        for (Title t : titles) if (series.equals(t.series())) return t;
+        return null;
+    }
+
+    Title createTitle(String url, JSONObject info) {
+        Title t = findTitle(url);
+        if (t != null) return t;
+        String name = pageName(url, info);
+        t = new Title();
+        t.dir = freeDir(name);
+        t.dir.mkdirs();
+        try {
+            t.meta.put("series", Urls.seriesKey(url));
+            t.meta.put("title", name);
+            t.meta.put("lastUrl", url);
+        } catch (Exception ignored) { }
+        saveTitle(t);
+        titles.add(t);
+        return t;
+    }
+
+    /** Series name: breadcrumb link to the series, else page title, else slug. */
+    String pageName(String url, JSONObject info) {
+        String series = Urls.seriesKey(url);
+        JSONArray crumbs = info.optJSONArray("crumbs");
+        for (int i = 0; crumbs != null && i < crumbs.length(); i++) {
+            JSONObject c = crumbs.optJSONObject(i);
+            if (c == null || Urls.chapter(c.optString("h")) != null) continue;
+            String name = c.optString("t").trim();
+            if (name.length() > 1 && series.equals(Urls.seriesKey(c.optString("h")))) return name;
+        }
+        String cleaned = Urls.cleanTitle(info.optString("title"), url);
+        return cleaned.length() > 1 ? cleaned : Urls.nameFromKey(series);
+    }
+
+    void recount(Title t) {
+        t.count = 0;
+        Iterator<String> keys = t.index.keys();
+        while (keys.hasNext()) {
+            JSONObject p = t.index.optJSONObject(keys.next());
+            if (p != null && new File(t.dir, p.optString("file")).exists()) t.count++;
+        }
+        t.bytes = folderSize(t.dir);
     }
 
     long folderSize(File dir) {
@@ -452,19 +654,13 @@ public class MainActivity extends Activity {
         return String.format(Locale.US, "%.2f GB", bytes / 1073741824.0);
     }
 
-    int downloadedCount(Title t) {
-        int n = 0;
-        Iterator<String> keys = t.index.keys();
-        while (keys.hasNext()) {
-            JSONObject p = t.index.optJSONObject(keys.next());
-            if (p != null && new File(t.dir, p.optString("file")).exists()) n++;
-        }
-        return n;
-    }
-
     void refreshLibrary() {
         listContainer.removeAllViews();
-        List<Title> titles = allTitles();
+        Collections.sort(titles, new Comparator<Title>() {
+            public int compare(Title a, Title b) {
+                return Long.compare(b.meta.optLong("updated", 0), a.meta.optLong("updated", 0));
+            }
+        });
         if (titles.isEmpty()) {
             TextView empty = text(
                     "No titles yet.\n\nPaste a title or chapter URL above, or share one "
@@ -475,7 +671,7 @@ public class MainActivity extends Activity {
             listContainer.addView(empty);
             return;
         }
-        for (Title t : titles) {
+        for (final Title t : titles) {
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
             card.setBackground(rounded(CARD, 14));
@@ -485,64 +681,81 @@ public class MainActivity extends Activity {
             cp.topMargin = dp(8);
             card.setLayoutParams(cp);
 
-            boolean active = cur != null && cur.dir.equals(t.dir) && downloading;
+            boolean active = cur == t && downloading;
             TextView name = text(t.title() + (active ? "   ⬇" : ""), 16, TEXT, true);
             card.addView(name);
             String last = t.meta.optString("lastChapter", "");
-            String sub = downloadedCount(t) + " chapters downloaded · " + fmtSize(folderSize(t.dir))
+            String sub = t.count + " chapters downloaded · " + fmtSize(t.bytes)
                     + (last.isEmpty() ? "" : " · last read: chapter " + last)
                     + (active ? " · downloading…" : "");
             TextView subTv = text(sub, 13, MUTED, false);
             subTv.setPadding(0, dp(3), 0, 0);
             card.addView(subTv);
 
-            card.setOnClickListener(v -> {
-                String lastUrl = t.meta.optString("lastUrl", t.prefix());
-                if (!lastUrl.isEmpty()) openUrl(lastUrl, false);
+            card.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    String lastUrl = t.meta.optString("lastUrl", "");
+                    if (!lastUrl.isEmpty()) openUrl(lastUrl, false);
+                }
             });
-            card.setOnLongClickListener(v -> {
-                showTitleMenu(t);
-                return true;
+            card.setOnLongClickListener(new View.OnLongClickListener() {
+                public boolean onLongClick(View v) {
+                    showTitleMenu(t);
+                    return true;
+                }
             });
             listContainer.addView(card);
         }
     }
 
-    void showTitleMenu(Title t) {
+    void showTitleMenu(final Title t) {
         new AlertDialog.Builder(this)
                 .setTitle(t.title())
-                .setItems(new String[]{"Rename", "Delete folder"}, (d, which) -> {
-                    if (which == 0) {
-                        EditText input = new EditText(this);
-                        input.setText(t.title());
-                        input.setTextColor(TEXT);
-                        new AlertDialog.Builder(this)
-                                .setTitle("Rename")
-                                .setView(input)
-                                .setPositiveButton("Save", (d2, w2) -> {
-                                    try {
-                                        t.meta.put("title", input.getText().toString().trim());
-                                        t.meta.put("titleLocked", true);
-                                    } catch (Exception ignored) { }
-                                    saveTitle(t);
-                                    refreshLibrary();
-                                })
-                                .setNegativeButton("Cancel", null)
-                                .show();
-                    } else {
-                        new AlertDialog.Builder(this)
-                                .setTitle("Delete this folder?")
-                                .setMessage("All downloaded chapters of \"" + t.title()
-                                        + "\" will be removed.")
-                                .setPositiveButton("Delete", (d2, w2) -> {
-                                    deleteRecursive(t.dir);
-                                    if (cur != null && cur.dir.equals(t.dir)) cur = null;
-                                    refreshLibrary();
-                                })
-                                .setNegativeButton("Cancel", null)
-                                .show();
+                .setItems(new String[]{"Rename", "Delete folder"},
+                        new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        if (which == 0) askRename(t);
+                        else askDelete(t);
                     }
                 })
+                .show();
+    }
+
+    void askRename(final Title t) {
+        final EditText input = new EditText(this);
+        input.setText(t.title());
+        input.setTextColor(TEXT);
+        new AlertDialog.Builder(this)
+                .setTitle("Rename")
+                .setView(input)
+                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        String name = input.getText().toString().trim();
+                        if (name.isEmpty()) return;
+                        if (cur == t) stopDownload();
+                        try { t.meta.put("title", name); } catch (Exception ignored) { }
+                        renameFolder(t, name);
+                        saveTitle(t);
+                        refreshLibrary();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    void askDelete(final Title t) {
+        new AlertDialog.Builder(this)
+                .setTitle("Delete this folder?")
+                .setMessage("All downloaded chapters of \"" + t.title() + "\" will be removed.")
+                .setPositiveButton("Delete", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        if (cur == t) { stopDownload(); cur = null; currentUrl = ""; }
+                        deleteRecursive(t.dir);
+                        titles.remove(t);
+                        refreshLibrary();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
                 .show();
     }
 
@@ -567,124 +780,19 @@ public class MainActivity extends Activity {
 
     // ----------------------------------------------------------- URL logic
 
-    String normalize(String url) {
-        if (url == null) return "";
-        String u = url.trim();
-        int hash = u.indexOf('#');
-        if (hash >= 0) u = u.substring(0, hash);
-        try {
-            Uri uri = Uri.parse(u);
-            String scheme = uri.getScheme() == null ? "https" : uri.getScheme().toLowerCase(Locale.US);
-            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.US);
-            String path = uri.getPath() == null ? "/" : uri.getPath();
-            if (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
-            String q = uri.getQuery();
-            return scheme + "://" + host + path + (q == null || q.isEmpty() ? "" : "?" + q);
-        } catch (Exception e) {
-            return u;
-        }
-    }
-
-    /** Title-folder prefix for a URL, e.g. https://site/webtoon/some-slug */
-    String prefixOf(String url) {
-        Uri uri = Uri.parse(normalize(url));
-        List<String> seg = uri.getPathSegments();
-        String base = uri.getScheme() + "://" + uri.getHost();
-        String[] markers = {"webtoon", "manga", "manhwa", "manhua", "comic", "comics",
-                "series", "title", "book", "novel", "read"};
-        for (int i = 0; i + 1 < seg.size(); i++) {
-            for (String m : markers) {
-                if (seg.get(i).equalsIgnoreCase(m)) {
-                    return base + "/" + seg.get(i) + "/" + seg.get(i + 1);
-                }
-            }
-        }
-        for (int i = 0; i < seg.size(); i++) {
-            if (chapterLabel(seg.get(i)) != null && i > 0) {
-                StringBuilder sb = new StringBuilder(base);
-                for (int j = 0; j < i; j++) sb.append("/").append(seg.get(j));
-                return sb.toString();
-            }
-        }
-        if (!seg.isEmpty()) return base + "/" + seg.get(0);
-        return base;
-    }
-
-    String slugOf(String prefix) {
-        Uri uri = Uri.parse(prefix);
-        List<String> seg = uri.getPathSegments();
-        return seg.isEmpty() ? uri.getHost() : seg.get(seg.size() - 1);
-    }
-
-    String prettifySlug(String slug) {
-        String s = slug.replace('-', ' ').replace('_', ' ').trim();
-        StringBuilder sb = new StringBuilder();
-        for (String w : s.split("\\s+")) {
-            if (w.isEmpty()) continue;
-            if (sb.length() > 0) sb.append(' ');
-            sb.append(Character.toUpperCase(w.charAt(0)));
-            if (w.length() > 1) sb.append(w.substring(1));
-        }
-        return sb.length() == 0 ? slug : sb.toString();
-    }
-
-    /** "chapter-24-5" -> "24.5", "chapter-0" -> "0", else null. */
-    String chapterLabel(String segmentOrUrl) {
-        if (segmentOrUrl == null) return null;
-        Matcher m = Pattern.compile("(?i)chapter[-_/]?(\\d+)(?:[-.](\\d+))?")
-                .matcher(segmentOrUrl);
-        if (!m.find()) {
-            m = Pattern.compile("(?i)(?:^|[-_/])ch[-_]?(\\d+)(?:[-.](\\d+))?(?:$|[-_/])")
-                    .matcher(segmentOrUrl);
-            if (!m.find()) return null;
-        }
-        return m.group(2) == null ? m.group(1) : m.group(1) + "." + m.group(2);
-    }
-
     double chapterNum(String label) {
         try { return label == null ? -1 : Double.parseDouble(label); }
         catch (Exception e) { return -1; }
     }
 
-    boolean isChapterUrl(String url) {
-        return chapterLabel(Uri.parse(normalize(url)).getPath()) != null;
-    }
-
-    Title titleForUrl(String url) {
-        String prefix = prefixOf(url);
-        for (Title t : allTitles()) {
-            if (prefix.equals(t.prefix())) return t;
-        }
-        String slug = slugOf(prefix).replaceAll("[^A-Za-z0-9._-]", "-");
-        String hash = String.format(Locale.US, "%06x", prefix.hashCode() & 0xFFFFFF);
-        File dir = new File(libraryRoot(), slug + "-" + hash);
-        dir.mkdirs();
-        Title t = loadTitle(dir);
-        try {
-            t.meta.put("prefix", prefix);
-            t.meta.put("title", prettifySlug(slugOf(prefix)));
-            t.meta.put("created", System.currentTimeMillis());
-        } catch (Exception ignored) { }
-        saveTitle(t);
-        return t;
-    }
+    boolean isChapterUrl(String url) { return Urls.chapter(url) != null; }
 
     JSONObject pageEntry(Title t, String url) {
         if (t == null) return null;
-        JSONObject p = t.index.optJSONObject(normalize(url));
+        JSONObject p = t.index.optJSONObject(Urls.key(url));
         if (p == null) return null;
         File f = new File(t.dir, p.optString("file"));
         return f.exists() && f.length() > 0 ? p : null;
-    }
-
-    String cleanTitle(String pageTitle) {
-        if (pageTitle == null) return "";
-        String s = pageTitle.trim();
-        s = s.split("\\s*[|–—]\\s*")[0].trim();
-        s = s.replaceAll("(?i)^read\\s+", "");
-        s = s.replaceAll("(?i)[-–—:]?\\s*chapter\\s*[\\d.]+.*$", "").trim();
-        s = s.replaceAll("(?i)\\s+(online|manhwa|manga|webtoon)$", "").trim();
-        return s;
     }
 
     // ------------------------------------------------------------ page JS
@@ -715,15 +823,20 @@ public class MainActivity extends Activity {
             + "if(!prev)prev=pick(/(^|\\s)(prev|previous|prev chapter|previous chapter)(\\s|$)|‹|«|←/i);"
             + "var imgs=document.querySelectorAll('img'),done=0;"
             + "for(var j=0;j<imgs.length;j++){if(imgs[j].complete&&imgs[j].naturalWidth>0)done++}"
-            + "var title=document.title||'';"
+            + "var og=document.querySelector('meta[property=\"og:title\"]');"
+            + "var title=document.title||(og?og.content:'');"
+            + "var crumbs=[].slice.call(document.querySelectorAll("
+            + "'.breadcrumb a[href],[class*=breadcrumb] a[href]')).slice(0,12)"
+            + ".map(function(a){return{h:a.href,t:(a.textContent||'').trim()}});"
             + "var body=(document.body?document.body.innerText:'').slice(0,3000);"
-            + "var ch=/just a moment|attention required|checking your browser|verify you are human|"
-            + "are you a robot|cloudflare/i.test(title)"
-            + "||/verify you are human|checking your browser|needs to review the security|"
-            + "enable javascript and cookies/i.test(body)"
-            + "||!!document.querySelector('#challenge-form,.cf-challenge,#cf-challenge-running,"
-            + "iframe[src*=\"challenges.cloudflare.com\"]');"
+            // A Turnstile widget on a normal page (comment box, login) is not a challenge.
+            + "var ch=!!window._cf_chl_opt"
+            + "||/^(just a moment|attention required|checking your browser)/i.test(document.title)"
+            + "||!!document.querySelector('#challenge-form,#challenge-running,#challenge-stage,"
+            + "#cf-challenge-running,.cf-browser-verification');"
+            + "var blocked=/sorry, you have been blocked|error code:? 10[01]\\d/i.test(body);"
             + "return JSON.stringify({title:title,next:next,prev:prev,challenge:ch,"
+            + "blocked:blocked,crumbs:crumbs,text:body.length,"
             + "imgs:imgs.length,done:done});"
             + "}catch(e){return JSON.stringify({error:String(e)})}})()";
 
@@ -742,77 +855,104 @@ public class MainActivity extends Activity {
 
     interface ExtractCallback { void onResult(JSONObject info); }
 
-    void extract(WebView w, ExtractCallback cb) {
-        w.evaluateJavascript(EXTRACT_JS, value -> {
-            JSONObject info = new JSONObject();
-            try {
-                if (value != null && !"null".equals(value)) {
-                    // evaluateJavascript returns a JSON-encoded string.
-                    String inner = new org.json.JSONTokener(value).nextValue().toString();
-                    info = new JSONObject(inner);
-                }
-            } catch (Exception ignored) { }
-            cb.onResult(info);
+    void extract(WebView w, final ExtractCallback cb) {
+        w.evaluateJavascript(EXTRACT_JS, new ValueCallback<String>() {
+            public void onReceiveValue(String value) {
+                JSONObject info = new JSONObject();
+                try {
+                    if (value != null && !"null".equals(value)) {
+                        // evaluateJavascript returns a JSON-encoded string.
+                        String inner = new org.json.JSONTokener(value).nextValue().toString();
+                        info = new JSONObject(inner);
+                    }
+                } catch (Exception ignored) { }
+                cb.onResult(info);
+            }
         });
     }
 
     // -------------------------------------------------------------- reader
 
-    void openUrl(String url, boolean forceLive) {
-        String u = normalize(url);
-        if (!u.startsWith("http")) return;
-        Title t = titleForUrl(u);
-        // Switching titles stops the old queue; it resumes from the new page.
-        if (cur == null || !cur.dir.equals(t.dir)) {
-            downloading = false;
-            loader.stopLoading();
-            loaderPollToken++;
-            verifyNeeded = false;
-        }
-        cur = t;
-        currentUrl = u;
-        currentNext = "";
-        currentPrev = "";
-        JSONObject p = pageEntry(cur, u);
-        if (p != null) {
-            currentNext = normalize(p.optString("next", ""));
-            currentPrev = normalize(p.optString("prev", ""));
-        }
-        try {
-            cur.meta.put("lastUrl", u);
-            String label = chapterLabel(Uri.parse(u).getPath());
-            if (label != null) cur.meta.put("lastChapter", label);
-        } catch (Exception ignored) { }
-        saveTitle(cur);
-        showReader();
-        updateReaderTitle();
-        maybeDeleteBehind(u);
+    /** A URL the user pasted or shared. */
+    void enterUrl(String url) {
+        failed.clear();
+        openUrl(url, false);
+        userEntered = true;
+    }
 
+    void openUrl(String url, boolean forceLive) {
+        if (Urls.parse(url) == null) return;
+        readerPollToken++;              // forget polls belonging to the old page
+        reader.stopLoading();
+        returnAfterVerify = "";
+        userEntered = false;
+        readerFailed = false;
+        switchTitle(findTitle(url));
+        JSONObject p = pageEntry(cur, url);
+        setCurrent(url, p);
+        showReader();
+        maybeDeleteBehind(url);
         if (p != null && !forceLive) {
             currentIsLocal = true;
-            File f = new File(cur.dir, p.optString("file"));
-            reader.loadUrl(Uri.fromFile(f).toString());
+            initialLoad = false;
             statusNote = "";
+            reader.loadUrl(Uri.fromFile(new File(cur.dir, p.optString("file"))).toString());
             ensurePrefetch();
         } else {
             currentIsLocal = false;
-            reader.loadUrl(u);
-            statusNote = "Loading…";
+            initialLoad = true;
+            statusNote = "Loading\u2026";
+            // Load the address as given. A trimmed URL gets redirected back and loops.
+            reader.loadUrl(url);
         }
         updateStatus();
     }
 
+    void switchTitle(Title t) {
+        if (cur != t) {
+            stopDownload();
+            verifyNeeded = false;
+        }
+        cur = t;
+    }
+
+    void stopDownload() {
+        loaderPollToken++;
+        downloading = false;
+        saving = false;
+        downloadingUrl = "";
+        if (loader != null) loader.stopLoading();
+    }
+
+    void setCurrent(String url, JSONObject p) {
+        currentUrl = url;
+        currentNext = p == null ? "" : p.optString("next", "");
+        currentPrev = p == null ? "" : p.optString("prev", "");
+        rememberPosition();
+        updateReaderTitle();
+    }
+
+    void rememberPosition() {
+        if (cur == null) return;
+        try {
+            cur.meta.put("lastUrl", currentUrl);
+            String label = Urls.chapter(currentUrl);
+            if (label != null) cur.meta.put("lastChapter", label);
+        } catch (Exception ignored) { }
+        saveTitle(cur);
+    }
+
     void updateReaderTitle() {
-        if (cur == null) { readerTitle.setText(""); return; }
-        String label = chapterLabel(Uri.parse(currentUrl).getPath());
-        readerTitle.setText(cur.title() + (label == null ? "" : " · Ch. " + label));
+        String label = Urls.chapter(currentUrl);
+        String name = cur != null ? cur.title() : Urls.host(currentUrl);
+        readerTitle.setText(name + (label == null ? "" : " · Ch. " + label));
     }
 
     void maybeDeleteBehind(String url) {
         if (!deleteBehind || cur == null) return;
-        double curNum = chapterNum(chapterLabel(Uri.parse(url).getPath()));
+        double curNum = chapterNum(Urls.chapter(url));
         if (curNum < 0) return;
-        List<String> remove = new ArrayList<>();
+        List<String> remove = new ArrayList<String>();
         Iterator<String> keys = cur.index.keys();
         while (keys.hasNext()) {
             String k = keys.next();
@@ -825,120 +965,177 @@ public class MainActivity extends Activity {
             }
         }
         for (String k : remove) cur.index.remove(k);
-        if (!remove.isEmpty()) saveTitle(cur);
+        if (!remove.isEmpty()) { recount(cur); saveTitle(cur); }
+    }
+
+    static boolean isHttp(String u) {
+        return u.startsWith("http://") || u.startsWith("https://");
+    }
+
+    /** Frames (Turnstile uses about:blank and about:srcdoc) must load untouched. */
+    static boolean blockFrame(String u) {
+        return !(isHttp(u) || u.startsWith("about:") || u.startsWith("data:")
+                || u.startsWith("blob:"));
+    }
+
+    static boolean isRedirect(WebResourceRequest r) {
+        try { // API 24; looked up this way so the build also works on an API 23 jar
+            return Boolean.TRUE.equals(
+                    WebResourceRequest.class.getMethod("isRedirect").invoke(r));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    static boolean sameSite(String a, String b) {
+        String h = Urls.host(a);
+        return !h.isEmpty() && (h.equals(Urls.host(b)) || h.endsWith("cloudflare.com"));
     }
 
     class ReaderClient extends WebViewClient {
-        @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             String u = request.getUrl().toString();
-            if (u.startsWith("http://") || u.startsWith("https://")) {
-                openUrl(u, false);
+            if (!request.isForMainFrame()) return blockFrame(u);
+            if (!isHttp(u)) return !u.startsWith("about:"); // block intent:, market:
+            if (currentIsLocal) { openUrl(u, false); return true; }
+            if (!sameSite(u, currentUrl)) {
+                return !(initialLoad && isRedirect(request)); // ad jumps are blocked
+            }
+            if (!isRedirect(request) && pageEntry(findTitle(u), u) != null
+                    && !Urls.key(u).equals(Urls.key(currentUrl))) {
+                openUrl(u, false);      // downloaded: open the saved copy
                 return true;
             }
-            return true; // block intent:/market:/etc.
+            return false;               // let the WebView keep POSTs and redirects
+        }
+
+        @Override
+        public void onPageStarted(WebView view, String url, Bitmap icon) {
+            if (url == null || !isHttp(url) || view != reader) return;
+            readerPollToken++;
+            readerFailed = false;
+            readerHttpError = 0;
+            currentIsLocal = false;
+            if (!Urls.key(url).equals(Urls.key(currentUrl))) {
+                switchTitle(findTitle(url));
+                setCurrent(url, pageEntry(cur, url));
+            } else {
+                currentUrl = url;
+            }
         }
 
         @Override
         public void onPageFinished(WebView view, String url) {
             CookieManager.getInstance().flush();
-            if (url == null) return;
+            if (url == null || view != reader) return;
             if (url.startsWith("file://")) {
-                // Downloaded copy: read its Next/Prev links, then top up the buffer.
-                extract(view, info -> {
-                    if (!info.optString("next").isEmpty())
-                        currentNext = normalize(info.optString("next"));
-                    if (!info.optString("prev").isEmpty())
-                        currentPrev = normalize(info.optString("prev"));
-                    recordLinks(currentUrl, info);
-                    ensurePrefetch();
-                    updateStatus();
-                });
-            } else if (url.startsWith("http")) {
-                String finalUrl = normalize(url);
-                if (!finalUrl.equals(currentUrl) && isChapterUrl(finalUrl)) {
-                    // Redirect landed on a chapter; adopt it as current.
-                    currentUrl = finalUrl;
-                    cur = titleForUrl(finalUrl);
-                    try { cur.meta.put("lastUrl", finalUrl); } catch (Exception ignored) { }
-                    saveTitle(cur);
-                    updateReaderTitle();
-                }
-                pollReaderSave(finalUrl, ++readerPollToken, System.currentTimeMillis(), -1, 0);
+                if (currentIsLocal) ensurePrefetch(); // links come from the index
+            } else if (isHttp(url) && Urls.key(url).equals(Urls.key(currentUrl))) {
+                initialLoad = false;
+                pollReaderSave(url, ++readerPollToken, System.currentTimeMillis(), -1, 0);
+            }
+        }
+
+        public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+            if (view != reader || !req.isForMainFrame() || currentIsLocal) return;
+            readerFailed = true;
+            statusNote = "Page failed to load: " + err.getDescription() + ". Tap Reload.";
+            updateStatus();
+        }
+
+        public void onReceivedHttpError(WebView view, WebResourceRequest req,
+                                        WebResourceResponse res) {
+            if (view != reader || !req.isForMainFrame()) return;
+            // Challenges answer 403 or 503; the page poll decides what those are.
+            int code = res.getStatusCode();
+            if (code == 403 || code == 503 || code == 429) {
+                readerHttpError = code;
+            } else {
+                readerFailed = true;
+                statusNote = "The site returned error " + code + ".";
+                updateStatus();
             }
         }
     }
 
-    /** Store next/prev/title learned from a page into its index entry. */
-    void recordLinks(String url, JSONObject info) {
-        if (cur == null) return;
-        String u = normalize(url);
-        JSONObject p = cur.index.optJSONObject(u);
-        if (p == null) return;
-        try {
-            if (!info.optString("next").isEmpty()) p.put("next", normalize(info.optString("next")));
-            if (!info.optString("prev").isEmpty()) p.put("prev", normalize(info.optString("prev")));
-            cur.index.put(u, p);
-            String cleaned = cleanTitle(info.optString("title"));
-            if (cleaned.length() > 2 && !cur.meta.optBoolean("titleLocked", false)) {
-                cur.meta.put("title", cleaned);
+    void pollReaderSave(final String url, final int token, final long started,
+                        final int lastDone, final int stable) {
+        if (token != readerPollToken || readerFailed) return;
+        extract(reader, new ExtractCallback() {
+            public void onResult(JSONObject info) {
+                if (token != readerPollToken) return;
+                if (info.optBoolean("challenge") || info.optBoolean("blocked")) {
+                    statusNote = info.optBoolean("blocked")
+                            ? "The site blocked this request."
+                            : "Complete the verification below. Stuck? Open this bar, Reset.";
+                    updateStatus();
+                    handler.postDelayed(new Runnable() {
+                        public void run() {
+                            pollReaderSave(url, token, System.currentTimeMillis(), -1, 0);
+                        }
+                    }, 1500);
+                    return;
+                }
+                reader.evaluateJavascript(forceImagesJs(false), null);
+                final int imgs = info.optInt("imgs", 0);
+                final int done = info.optInt("done", 0);
+                long elapsed = System.currentTimeMillis() - started;
+                boolean empty = imgs == 0 && info.optInt("text") < 20;
+                boolean settled = (!empty && done >= imgs && elapsed > 1000)
+                        || (!empty && done == lastDone && stable >= 3 && elapsed > 4000)
+                        || elapsed > 40000;
+                if (!settled) {
+                    final int nextStable = done == lastDone ? stable + 1 : 0;
+                    handler.postDelayed(new Runnable() {
+                        public void run() {
+                            pollReaderSave(url, token, started, done, nextStable);
+                        }
+                    }, 800);
+                    return;
+                }
+                if (readerHttpError != 0) {
+                    statusNote = "The site returned error " + readerHttpError
+                            + ". Nothing was saved.";
+                    updateStatus();
+                    return;
+                }
+                if (empty) {
+                    statusNote = "The page is blank. Tap Reload, or open this bar and Reset.";
+                    updateStatus();
+                    return;
+                }
+                onPageReady(url, token, info);
             }
-        } catch (Exception ignored) { }
-        saveTitle(cur);
-        updateReaderTitle();
+        });
     }
 
-    void pollReaderSave(String url, int token, long started, int lastDone, int stable) {
-        if (token != readerPollToken) return;
-        reader.evaluateJavascript(forceImagesJs(false), null);
-        extract(reader, info -> {
-            if (token != readerPollToken) return;
-            if (info.optBoolean("challenge", false)) {
-                statusNote = "Cloudflare verification — complete it above, then reading continues.";
-                updateStatus();
-                // Keep watching; once cleared, onPageFinished or this poll saves the page.
-                handler.postDelayed(
-                        () -> pollReaderSave(url, token, started, -1, 0), 1500);
-                return;
-            }
-            if (!info.optString("next").isEmpty()) currentNext = normalize(info.optString("next"));
-            if (!info.optString("prev").isEmpty()) currentPrev = normalize(info.optString("prev"));
-            int imgs = info.optInt("imgs", 0);
-            int done = info.optInt("done", 0);
-            long elapsed = System.currentTimeMillis() - started;
-            boolean settled = imgs == 0 || done >= imgs
-                    || (done == lastDone && stable >= 3 && elapsed > 4000)
-                    || elapsed > 40000;
-            if (!settled) {
-                int nextStable = done == lastDone ? stable + 1 : 0;
-                handler.postDelayed(
-                        () -> pollReaderSave(url, token, started, done, nextStable), 800);
-                return;
-            }
-            statusNote = "";
-            if (isChapterUrl(url)) {
-                saveArchive(reader, url, info, ok -> {
-                    if (!returnAfterVerify.isEmpty()
-                            && !normalize(returnAfterVerify).equals(normalize(url))) {
-                        String back = returnAfterVerify;
-                        returnAfterVerify = "";
-                        openUrl(back, false);
-                    } else {
-                        returnAfterVerify = "";
-                        ensurePrefetch();
-                        updateStatus();
-                    }
-                });
-            } else {
-                // Title/index page: learn the series name, wait for a chapter.
-                String cleaned = cleanTitle(info.optString("title"));
-                if (cleaned.length() > 2 && cur != null
-                        && !cur.meta.optBoolean("titleLocked", false)) {
-                    try { cur.meta.put("title", cleaned); } catch (Exception ignored) { }
-                    saveTitle(cur);
-                    updateReaderTitle();
+    void onPageReady(final String url, final int token, final JSONObject info) {
+        statusNote = "";
+        boolean chapter = isChapterUrl(url);
+        if (chapter || userEntered || cur != null) {
+            cur = createTitle(url, info);
+            userEntered = false;
+            rememberPosition();
+            updateReaderTitle();
+        }
+        currentNext = info.optString("next");
+        currentPrev = info.optString("prev");
+        if (!chapter || cur == null) {
+            statusNote = "Open a chapter to start downloading ahead.";
+            updateStatus();
+            return;
+        }
+        saveArchive(reader, cur, url, info, new SaveCallback() {
+            public void onDone(boolean ok) {
+                if (token != readerPollToken) return;
+                if (!returnAfterVerify.isEmpty()
+                        && !Urls.key(returnAfterVerify).equals(Urls.key(url))) {
+                    openUrl(returnAfterVerify, false);
+                    return;
                 }
-                statusNote = "Open a chapter to start downloading ahead.";
+                returnAfterVerify = "";
+                if (!ok) statusNote = "This chapter could not be saved. Tap Reload.";
+                ensurePrefetch();
                 updateStatus();
             }
         });
@@ -946,45 +1143,38 @@ public class MainActivity extends Activity {
 
     interface SaveCallback { void onDone(boolean ok); }
 
-    void saveArchive(WebView w, String url, JSONObject info, SaveCallback cb) {
-        if (cur == null) { cb.onDone(false); return; }
-        String u = normalize(url);
-        String label = chapterLabel(Uri.parse(u).getPath());
-        String fileName = label != null
+    void saveArchive(WebView w, final Title t, String url, final JSONObject info,
+                     final SaveCallback cb) {
+        final String u = Urls.key(url);
+        final String label = Urls.chapter(url);
+        final String fileName = label != null
                 ? "chapter-" + label + ".mht"
                 : "page-" + String.format(Locale.US, "%08x", u.hashCode()) + ".mht";
-        File tmp = new File(cur.dir, fileName + ".tmp.mht");
-        File dest = new File(cur.dir, fileName);
-        w.saveWebArchive(tmp.getAbsolutePath(), false, savedPath -> {
-            boolean ok = savedPath != null && tmp.exists() && tmp.length() > 0;
-            if (ok) {
-                if (dest.exists()) dest.delete();
-                ok = tmp.renameTo(dest);
+        final File tmp = new File(t.dir, fileName + ".tmp.mht");
+        w.saveWebArchive(tmp.getAbsolutePath(), false, new ValueCallback<String>() {
+            public void onReceiveValue(String savedPath) {
+                File dest = new File(t.dir, fileName);
+                boolean ok = savedPath != null && tmp.exists() && tmp.length() > 0;
+                if (ok) {
+                    if (dest.exists()) dest.delete();
+                    ok = tmp.renameTo(dest);
+                }
+                if (ok) {
+                    try {
+                        JSONObject p = new JSONObject();
+                        p.put("file", fileName);
+                        if (label != null) p.put("chapter", label);
+                        p.put("next", info.optString("next"));
+                        p.put("prev", info.optString("prev"));
+                        t.index.put(u, p);
+                    } catch (Exception ignored) { }
+                    recount(t);
+                    saveTitle(t);
+                } else {
+                    tmp.delete();
+                }
+                cb.onDone(ok);
             }
-            if (ok) {
-                try {
-                    JSONObject p = new JSONObject();
-                    p.put("file", fileName);
-                    if (label != null) p.put("chapter", label);
-                    p.put("title", info.optString("title"));
-                    if (!info.optString("next").isEmpty())
-                        p.put("next", normalize(info.optString("next")));
-                    if (!info.optString("prev").isEmpty())
-                        p.put("prev", normalize(info.optString("prev")));
-                    p.put("size", dest.length());
-                    p.put("savedAt", System.currentTimeMillis());
-                    cur.index.put(u, p);
-                    String cleaned = cleanTitle(info.optString("title"));
-                    if (cleaned.length() > 2 && !cur.meta.optBoolean("titleLocked", false)) {
-                        cur.meta.put("title", cleaned);
-                    }
-                } catch (Exception ignored) { }
-                saveTitle(cur);
-                updateReaderTitle();
-            } else {
-                tmp.delete();
-            }
-            cb.onDone(ok);
         });
     }
 
@@ -1015,150 +1205,177 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Downloaded chapters contiguous ahead of current, and the next missing URL. */
-    int aheadCount(String[] frontierOut) {
+    /** Downloaded chapters ahead of the current one; frontierOut gets the next missing URL. */
+    int aheadCount(String[] frontierOut, List<String> ready) {
         int ahead = 0;
         String u = currentUrl;
-        for (int i = 0; i < 100; i++) {
-            JSONObject p = cur == null ? null : cur.index.optJSONObject(u);
-            String nxt = p != null ? normalize(p.optString("next", ""))
-                    : (u.equals(currentUrl) ? currentNext : "");
-            if (nxt.isEmpty()) break;
-            if (pageEntry(cur, nxt) != null) {
-                ahead++;
-                u = nxt;
-            } else {
-                if (frontierOut != null) frontierOut[0] = nxt;
-                break;
+        Set<String> seen = new HashSet<String>();
+        seen.add(Urls.key(u));
+        for (int i = 0; i < 100 && cur != null; i++) {
+            JSONObject p = cur.index.optJSONObject(Urls.key(u));
+            String nxt = p != null ? p.optString("next", "")
+                    : (i == 0 ? currentNext : "");
+            if (nxt.isEmpty() || !seen.add(Urls.key(nxt))) break;
+            if (pageEntry(cur, nxt) == null) {
+                if (frontierOut != null) { frontierOut[0] = nxt; frontierOut[1] = u; }
+                return ahead;
             }
+            ahead++;
+            u = nxt;
+            if (ready != null) ready.add(String.valueOf(Urls.chapter(nxt)));
         }
+        if (frontierOut != null) frontierOut[1] = u;
         return ahead;
     }
 
-    String guessNextUrl(String url) {
-        Matcher m = Pattern.compile("(?i)(chapter[-_/])(\\d+)(?![-.]\\d)")
-                .matcher(url);
-        if (!m.find()) return "";
-        int n = Integer.parseInt(m.group(2));
-        return url.substring(0, m.start()) + m.group(1) + (n + 1) + url.substring(m.end());
-    }
-
     void ensurePrefetch() {
-        if (cur == null || downloading || paused || verifyNeeded) { updateStatus(); return; }
-        if (!isChapterUrl(currentUrl)) { updateStatus(); return; }
-        if (pagesAhead <= 0) { updateStatus(); return; }
-        if (!online()) { statusNote = "Offline — reading downloaded chapters."; updateStatus(); return; }
-        if (wifiOnly && !onWifi()) {
-            statusNote = "Downloads paused — Wi-Fi only is on.";
+        if (cur == null || downloading || saving || paused || verifyNeeded
+                || !isChapterUrl(currentUrl) || pagesAhead <= 0) {
             updateStatus();
             return;
         }
-        String[] frontier = {""};
-        int ahead = aheadCount(frontier);
-        if (ahead >= pagesAhead) { statusNote = ""; updateStatus(); return; }
+        if (!online()) { statusNote = "Offline. Reading downloaded chapters."; updateStatus(); return; }
+        if (wifiOnly && !onWifi()) {
+            statusNote = "Downloads paused: Wi-Fi only is on.";
+            updateStatus();
+            return;
+        }
+        String[] frontier = {"", ""};
+        int ahead = aheadCount(frontier, null);
+        if (ahead >= pagesAhead) { updateStatus(); return; }
         String target = frontier[0];
         guessFromUrl = "";
         if (target.isEmpty()) {
-            // No Next link known from the frontier page; try chapter N+1 and
-            // validate it by its Prev link before keeping it.
-            String base = currentUrl;
-            for (int i = 0; i < ahead; i++) {
-                JSONObject p = cur.index.optJSONObject(base);
-                if (p == null) break;
-                base = normalize(p.optString("next", base));
-            }
-            target = guessNextUrl(base);
-            if (target.isEmpty() || pageEntry(cur, target) != null) {
-                statusNote = "No next chapter found from here.";
-                updateStatus();
-                return;
-            }
-            guessFromUrl = base;
+            // No Next link: try chapter N+1, kept only if its Prev points back.
+            target = Urls.guessNext(frontier[1]);
+            guessFromUrl = frontier[1];
+        }
+        if (target.isEmpty() || pageEntry(cur, target) != null
+                || failed.contains(Urls.key(target))) {
+            updateStatus();
+            return;
         }
         startDownload(target);
     }
 
     void startDownload(String url) {
         downloading = true;
-        downloadingUrl = normalize(url);
+        downloadingUrl = url;
         dlImgs = 0;
         dlImgsDone = 0;
         statusNote = "";
+        final int token = ++loaderPollToken;
         updateStatus();
-        loader.loadUrl(downloadingUrl);
+        loader.loadUrl(url);
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                if (token == loaderPollToken && downloading && dlImgs == 0) {
+                    failDownload("The next chapter timed out. Retry from this bar.");
+                }
+            }
+        }, 90000);
+    }
+
+    void failDownload(String note) {
+        failed.add(Urls.key(downloadingUrl));
+        stopDownload();
+        statusNote = note;
+        updateStatus();
     }
 
     class LoaderClient extends WebViewClient {
-        @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             String u = request.getUrl().toString();
-            if (!(u.startsWith("http://") || u.startsWith("https://"))) return true;
-            // Stay on the target site (plus Cloudflare challenge hosts);
-            // block ad/redirect navigations away from the chapter.
-            String host = request.getUrl().getHost();
-            String targetHost = Uri.parse(downloadingUrl).getHost();
-            if (host == null) return true;
-            return !(host.equals(targetHost) || host.endsWith(".cloudflare.com")
-                    || host.equals("challenges.cloudflare.com"));
+            if (!request.isForMainFrame()) return blockFrame(u);
+            if (!isHttp(u)) return true;
+            return !(isRedirect(request) || sameSite(u, downloadingUrl));
+        }
+
+        @Override
+        public void onPageStarted(WebView view, String url, Bitmap icon) {
+            loaderHttpError = 0;
+        }
+
+        public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+            if (view != loader || !downloading || !req.isForMainFrame()) return;
+            failDownload("The next chapter failed to load. Retry from this bar.");
+        }
+
+        public void onReceivedHttpError(WebView view, WebResourceRequest req,
+                                        WebResourceResponse res) {
+            if (view != loader || !downloading || !req.isForMainFrame()) return;
+            int code = res.getStatusCode();
+            if (code == 403 || code == 503 || code == 429) loaderHttpError = code;
+            else failDownload("No next chapter (error " + code + ").");
         }
 
         @Override
         public void onPageFinished(WebView view, String url) {
             CookieManager.getInstance().flush();
-            if (!downloading || url == null || !url.startsWith("http")) return;
-            pollLoader(++loaderPollToken, System.currentTimeMillis(), -1, 0);
+            if (view != loader || !downloading || saving || url == null || !isHttp(url)) return;
+            pollLoader(url, ++loaderPollToken, System.currentTimeMillis(), -1, 0);
         }
     }
 
-    void pollLoader(int token, long started, int lastDone, int stable) {
+    void pollLoader(final String pageUrl, final int token, final long started,
+                    final int lastDone, final int stable) {
         if (token != loaderPollToken || !downloading) return;
-        loader.evaluateJavascript(forceImagesJs(true), null);
-        extract(loader, info -> {
-            if (token != loaderPollToken || !downloading) return;
-            if (info.optBoolean("challenge", false)) {
-                downloading = false;
-                verifyNeeded = true;
-                verifyUrl = downloadingUrl;
-                statusNote = "";
-                updateStatus();
-                toast("Cloudflare verification needed — tap the status bar");
-                return;
-            }
-            dlImgs = info.optInt("imgs", 0);
-            dlImgsDone = info.optInt("done", 0);
-            updateStatus();
-            long elapsed = System.currentTimeMillis() - started;
-            boolean settled = dlImgs == 0 || dlImgsDone >= dlImgs
-                    || (dlImgsDone == lastDone && stable >= 4 && elapsed > 6000)
-                    || elapsed > 60000;
-            if (!settled) {
-                int nextStable = dlImgsDone == lastDone ? stable + 1 : 0;
-                handler.postDelayed(() -> pollLoader(token, started, dlImgsDone, nextStable), 800);
-                return;
-            }
-            // Validate a guessed URL: its Prev link must point back to the base.
-            if (!guessFromUrl.isEmpty()) {
-                String prev = normalize(info.optString("prev", ""));
-                if (!prev.isEmpty() && !prev.equals(normalize(guessFromUrl))) {
-                    downloading = false;
-                    statusNote = "No next chapter found from here.";
+        extract(loader, new ExtractCallback() {
+            public void onResult(JSONObject info) {
+                if (token != loaderPollToken || !downloading) return;
+                if (info.optBoolean("challenge")) {
+                    verifyUrl = downloadingUrl;
+                    stopDownload();
+                    verifyNeeded = true;
+                    statusNote = "";
                     updateStatus();
+                    toast("Verification needed. Tap the status bar.");
                     return;
                 }
-            }
-            String finishedUrl = downloadingUrl;
-            saveArchive(loader, finishedUrl, info, ok -> {
-                downloading = false;
-                downloadingUrl = "";
-                if (!ok) {
-                    statusNote = "A chapter failed to save; it will retry when you move on.";
-                    updateStatus();
+                if (info.optBoolean("blocked") || loaderHttpError != 0) {
+                    failDownload("The site blocked the download.");
                     return;
                 }
-                // Small pause between chapters to stay polite to the site.
-                handler.postDelayed(() -> ensurePrefetch(), 800);
+                loader.evaluateJavascript(forceImagesJs(true), null);
+                dlImgs = info.optInt("imgs", 0);
+                dlImgsDone = info.optInt("done", 0);
                 updateStatus();
-            });
+                long elapsed = System.currentTimeMillis() - started;
+                boolean settled = (dlImgs > 0 && dlImgsDone >= dlImgs && elapsed > 1500)
+                        || (dlImgsDone == lastDone && stable >= 4 && elapsed > 6000)
+                        || elapsed > 60000;
+                if (!settled) {
+                    final int done = dlImgsDone;
+                    final int nextStable = done == lastDone ? stable + 1 : 0;
+                    handler.postDelayed(new Runnable() {
+                        public void run() {
+                            pollLoader(pageUrl, token, started, done, nextStable);
+                        }
+                    }, 800);
+                    return;
+                }
+                boolean wrongPage = !isChapterUrl(pageUrl)
+                        || !Urls.seriesKey(pageUrl).equals(Urls.seriesKey(currentUrl))
+                        || (!guessFromUrl.isEmpty() && !Urls.key(info.optString("prev"))
+                                .equals(Urls.key(guessFromUrl)));
+                if (wrongPage || dlImgsDone + info.optInt("text") == 0) {
+                    failDownload("No next chapter found from here.");
+                    return;
+                }
+                saving = true;
+                saveArchive(loader, cur, downloadingUrl, info, new SaveCallback() {
+                    public void onDone(boolean ok) {
+                        if (token != loaderPollToken) return;
+                        if (!ok) { failDownload("A chapter failed to save."); return; }
+                        stopDownload();
+                        // Small pause between chapters to stay polite to the site.
+                        handler.postDelayed(new Runnable() {
+                            public void run() { ensurePrefetch(); }
+                        }, 800);
+                        updateStatus();
+                    }
+                });
+            }
         });
     }
 
@@ -1166,19 +1383,21 @@ public class MainActivity extends Activity {
 
     void updateStatus() {
         if (statusBar == null) return;
-        pauseBtn.setText(paused ? "Resume downloads" : "Pause downloads");
-        String[] frontier = {""};
-        int ahead = cur == null ? 0 : aheadCount(frontier);
+        pauseBtn.setText(paused ? "Resume downloads"
+                : !failed.isEmpty() ? "Retry downloads" : "Pause downloads");
+        String[] frontier = {"", ""};
+        List<String> ready = new ArrayList<String>();
+        int ahead = aheadCount(frontier, ready);
         String main;
         int bg;
         if (verifyNeeded) {
-            String label = chapterLabel(Uri.parse(verifyUrl).getPath());
+            String label = Urls.chapter(verifyUrl);
             main = "⚠ Cloudflare verification needed"
-                    + (label == null ? "" : " for chapter " + label) + " — tap to verify";
+                    + (label == null ? "" : " for chapter " + label) + ": tap to verify";
             bg = 0xFF3A2A12;
             statusBar.setTextColor(0xFFFFC46B);
         } else if (downloading) {
-            String label = chapterLabel(Uri.parse(downloadingUrl).getPath());
+            String label = Urls.chapter(downloadingUrl);
             main = "⬇ Downloading chapter " + (label == null ? "…" : label)
                     + (dlImgs > 0 ? " · " + dlImgsDone + "/" + dlImgs + " images" : " · loading…")
                     + " · " + ahead + "/" + pagesAhead + " ahead  ▾";
@@ -1210,31 +1429,20 @@ public class MainActivity extends Activity {
         if (wifiOnly) sb.append(" · Wi-Fi only");
         sb.append("\n");
         if (cur != null) {
-            String u = currentUrl;
-            List<String> ready = new ArrayList<>();
-            for (int i = 0; i < 100; i++) {
-                JSONObject p = cur.index.optJSONObject(u);
-                String nxt = p != null ? normalize(p.optString("next", ""))
-                        : (u.equals(currentUrl) ? currentNext : "");
-                if (nxt.isEmpty() || pageEntry(cur, nxt) == null) break;
-                String l = chapterLabel(Uri.parse(nxt).getPath());
-                ready.add(l == null ? "?" : l);
-                u = nxt;
-            }
             sb.append("Ready ahead: ")
-                    .append(ready.isEmpty() ? "none" : String.join(", ", ready)).append("\n");
+                    .append(ready.isEmpty() ? "none" : TextUtils.join(", ", ready)).append("\n");
             if (downloading) {
-                String l = chapterLabel(Uri.parse(downloadingUrl).getPath());
+                String l = Urls.chapter(downloadingUrl);
                 sb.append("Downloading: chapter ").append(l == null ? "…" : l)
                         .append(dlImgs > 0 ? " (" + dlImgsDone + "/" + dlImgs + " images)" : "")
                         .append("\n");
             }
             if (!frontier[0].isEmpty() && !downloading) {
-                String l = chapterLabel(Uri.parse(frontier[0]).getPath());
+                String l = Urls.chapter(frontier[0]);
                 sb.append("Next to fetch: chapter ").append(l == null ? "…" : l).append("\n");
             }
-            sb.append("Folder: ").append(downloadedCount(cur)).append(" chapters · ")
-                    .append(fmtSize(folderSize(cur.dir)));
+            sb.append("Folder: ").append(cur.count).append(" chapters · ")
+                    .append(fmtSize(cur.bytes));
         }
         queueText.setText(sb.toString());
     }
@@ -1246,9 +1454,9 @@ public class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(12), dp(20), dp(4));
 
-        TextView label = text("Chapters to download ahead: " + pagesAhead, 15, TEXT, false);
+        final TextView label = text("Chapters to download ahead: " + pagesAhead, 15, TEXT, false);
         box.addView(label);
-        SeekBar seek = new SeekBar(this);
+        final SeekBar seek = new SeekBar(this);
         seek.setMax(20);
         seek.setProgress(pagesAhead);
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -1260,42 +1468,34 @@ public class MainActivity extends Activity {
         });
         box.addView(seek);
 
-        CheckBox wifi = new CheckBox(this);
+        final CheckBox wifi = new CheckBox(this);
         wifi.setText("Download only on Wi-Fi");
         wifi.setTextColor(TEXT);
         wifi.setChecked(wifiOnly);
         box.addView(wifi);
 
-        CheckBox del = new CheckBox(this);
+        final CheckBox del = new CheckBox(this);
         del.setText("Delete chapters behind me (keep previous one)");
         del.setTextColor(TEXT);
         del.setChecked(deleteBehind);
         box.addView(del);
 
-        CheckBox desk = new CheckBox(this);
-        desk.setText("Desktop user agent (may re-trigger Cloudflare)");
-        desk.setTextColor(TEXT);
-        desk.setChecked(desktopUa);
-        box.addView(desk);
-
         new AlertDialog.Builder(this)
                 .setTitle("Settings")
                 .setView(box)
-                .setPositiveButton("Save", (d, w) -> {
-                    pagesAhead = seek.getProgress();
-                    wifiOnly = wifi.isChecked();
-                    deleteBehind = del.isChecked();
-                    boolean uaChanged = desktopUa != desk.isChecked();
-                    desktopUa = desk.isChecked();
-                    prefs.edit()
-                            .putInt("pagesAhead", pagesAhead)
-                            .putBoolean("wifiOnly", wifiOnly)
-                            .putBoolean("deleteBehind", deleteBehind)
-                            .putBoolean("desktopUa", desktopUa)
-                            .apply();
-                    if (uaChanged) applyUserAgent();
-                    ensurePrefetch();
-                    updateStatus();
+                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        pagesAhead = seek.getProgress();
+                        wifiOnly = wifi.isChecked();
+                        deleteBehind = del.isChecked();
+                        prefs.edit()
+                                .putInt("pagesAhead", pagesAhead)
+                                .putBoolean("wifiOnly", wifiOnly)
+                                .putBoolean("deleteBehind", deleteBehind)
+                                .remove("desktopUa")
+                                .apply();
+                        ensurePrefetch();
+                    }
                 })
                 .setNegativeButton("Cancel", null)
                 .show();

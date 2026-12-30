@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.2.0 — 2026-12-31
+
+Cloudflare and navigation fixes, confirmed working on-device.
+
+- Fixed blank page / no load after Cloudflare verification: URLs keep their
+  trailing slash, the Cloudflare frame is no longer treated as an opened
+  page, and `about:blank` / `about:srcdoc` (needed by Turnstile) are allowed.
+- Folders are named after the title and created only after a page loads.
+- Reader title has its own row; new Paste button; URL box keyboard type fixed.
+- "Reset site check" (status bar dropdown) clears cookies and cache when
+  verification is stuck. Downloads are kept.
+- Desktop user agent option removed (it can break verification).
+- Empty folders left by v0.1.0 are deleted on first launch.
+
 ## v0.1.0 — 2026-12-30
 
 First release.

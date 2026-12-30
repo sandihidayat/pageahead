@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Changelog
+  0.2.0  Window background uses a color resource so it links on the API 23 jar.
+-->
 <resources>
+    <color name="bg">#12141C</color>
     <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#12141C</item>
+        <item name="android:windowBackground">@color/bg</item>
         <item name="android:colorAccent">#FF7A1A</item>
         <item name="android:statusBarColor">#12141C</item>
         <item name="android:navigationBarColor">#12141C</item>
