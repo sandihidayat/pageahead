@@ -1,5 +1,6 @@
 <!--
 Changelog
+0.4.0  Storage folder with file moving; import of MHTML pages.
 0.3.0  Downloaded-chapter list, Next disabled when unavailable, offline taps stay put.
 0.2.0  Cloudflare and navigation fixes, title-named folders, layout, Reset site check.
 0.1.0  First release.
@@ -17,6 +18,9 @@ own Next/Prev buttons keep working offline through downloaded chapters.
 - Chapters are saved as `.mht` web archives, one per chapter, in the app's
   library folder (`Android/data/app.pageahead/files/library/<title name>/`),
   with `meta.json` / `index.json` mapping URLs to files.
+- "Add files" (multi-select) and "Add folder" import saved MHTML pages,
+  with or without an extension, grouped by title and chapter. Move or copy.
+- Settings can change the storage folder; title folders are moved there.
 - "List" in the reader shows every downloaded chapter; tap one to jump to it.
 - Download status bar shows the chapter and image progress; tap it for the
   queue dropdown and pause/resume.
@@ -26,9 +30,14 @@ own Next/Prev buttons keep working offline through downloaded chapters.
   verification is stuck. Downloads are kept.
 - Downloads run while the app is in the foreground; closing the app pauses
   them and they resume on return. No background service.
-- Permissions: INTERNET and ACCESS_NETWORK_STATE only.
+- Permissions: INTERNET, ACCESS_NETWORK_STATE, and file access (asked only
+  for a chosen storage folder or "Add folder").
 
 Build: run `python3 tools/make_icon.py` once to generate launcher icons
 (the source archive already includes them), then `./build.sh` — manual
 aapt2 + javac + d8 pipeline, no Gradle.
 Package: `app.pageahead`, minSdk 26, targetSdk 34.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

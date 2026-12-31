@@ -1,5 +1,6 @@
 /*
  * Changelog
+ * 0.4.0  Chapter number from page titles; local addresses for imported pages.
  * 0.2.0  New file. URL, chapter and folder-name rules moved out of MainActivity.
  */
 package app.pageahead;
@@ -138,6 +139,28 @@ final class Urls {
         if (!site.isEmpty()) s = s.replaceAll("(?i)\\s+-\\s+" + Pattern.quote(site) + "\\b.*$", "");
         s = s.replaceAll("(?i)(\\s+(online|free|manhwa|manga|manhua|webtoon))+$", "");
         return s.trim();
+    }
+
+    /** Host used for imported pages that carry no web address. Never loaded. */
+    static final String LOCAL = "local.invalid";
+
+    static String chapterInTitle(String title) {
+        Matcher m = Pattern.compile("(?i)\\b(?:chapter|chap|episode|ch\\.?)[\\s._-]*(\\d+(?:\\.\\d+)?)")
+                .matcher(title);
+        return m.find() ? m.group(1) : null;
+    }
+
+    /** Letters and digits only, for matching the same title written differently. */
+    static String norm(String title) {
+        return title.toLowerCase(Locale.US).replaceAll("[^\\p{L}\\p{N}]", "");
+    }
+
+    static String localUrl(String name, String chapter, String fileName) {
+        String slug = name.toLowerCase(Locale.US).replaceAll("[^\\p{L}\\p{N}]+", "-")
+                .replaceAll("^-+|-+$", "");
+        String last = chapter != null ? "chapter-" + chapter.replace('.', '-')
+                : "page-" + Integer.toHexString(fileName.hashCode());
+        return "https://" + LOCAL + "/series/" + (slug.isEmpty() ? "imported" : slug) + "/" + last;
     }
 
     static String folderName(String title) {

@@ -11,8 +11,8 @@ JDK="$HOME/workspace/android-dev/jdk"
 export JAVA_HOME="$JDK"
 export PATH="$JDK/bin:$PATH"
 
-VERSION_NAME="0.3.0"
-VERSION_CODE="3"
+VERSION_NAME="0.4.0"
+VERSION_CODE="4"
 OUT_APK="$ROOT/dist/pageahead-$VERSION_NAME.apk"
 
 cd "$ROOT"

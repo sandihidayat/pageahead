@@ -1,5 +1,7 @@
 /*
  * Changelog
+ * 0.4.0  Changeable storage folder (files are moved). Import of MHTML pages,
+ *        including files without an extension, by folder or multi-select.
  * 0.3.0  Downloaded-chapter list. Next is disabled when it cannot open anything.
  *        Offline taps no longer leave the current page. Prev/Next fall back to
  *        the nearest downloaded chapter.
@@ -23,7 +25,14 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
+import android.app.ProgressDialog;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -150,6 +159,9 @@ public class MainActivity extends Activity {
     int loaderPollToken = 0;
 
     List<Title> titles;
+    boolean busy = false;          // files are being moved or imported
+    boolean storageOk = true;
+    static final int PICK_FILES = 41;
 
     static class Title {
         File dir;
@@ -191,7 +203,7 @@ public class MainActivity extends Activity {
     }
 
     void handleIntent(Intent intent) {
-        if (intent == null) return;
+        if (intent == null || busy) return;
         String shared = null;
         if (Intent.ACTION_SEND.equals(intent.getAction())) {
             shared = intent.getStringExtra(Intent.EXTRA_TEXT);
@@ -284,6 +296,21 @@ public class MainActivity extends Activity {
         });
         row.addView(open, weighted(8));
         libraryView.addView(row);
+
+        LinearLayout imports = new LinearLayout(this);
+        imports.setOrientation(LinearLayout.HORIZONTAL);
+        imports.setPadding(0, dp(8), 0, 0);
+        Button addFiles = button("Add files", CARD2, TEXT);
+        addFiles.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { pickFiles(); }
+        });
+        imports.addView(addFiles, weighted(0));
+        Button addFolder = button("Add folder", CARD2, TEXT);
+        addFolder.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { pickImportFolder(); }
+        });
+        imports.addView(addFolder, weighted(8));
+        libraryView.addView(imports);
 
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
@@ -517,6 +544,13 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------- storage
 
     File libraryRoot() {
+        String custom = prefs.getString("libraryDir", "");
+        return custom.isEmpty() ? defaultRoot() : new File(custom);
+    }
+
+    boolean customRoot() { return !prefs.getString("libraryDir", "").isEmpty(); }
+
+    File defaultRoot() {
         File ext = getExternalFilesDir(null);
         File base = ext != null ? ext : getFilesDir();
         File root = new File(base, "library");
@@ -572,15 +606,19 @@ public class MainActivity extends Activity {
     /** Reads the library once; also upgrades 0.1.0 folders. */
     void loadLibrary() {
         titles = new ArrayList<Title>();
+        storageOk = !customRoot() || (hasStorage() && libraryRoot().isDirectory());
+        if (!storageOk) return;
         File[] dirs = libraryRoot().listFiles();
         if (dirs == null) return;
         for (File d : dirs) {
-            if (!d.isDirectory()) continue;
+            // A chosen folder may hold other things. Only touch our own title folders.
+            if (!d.isDirectory() || !new File(d, "meta.json").exists()) continue;
             Title t = loadTitle(d);
             recount(t);
+            if (t.series().isEmpty() && !t.meta.has("prefix")) continue; // not ours
             if (t.series().isEmpty()) {
                 // 0.1.0 also made folders for ad and challenge frames. Those hold nothing.
-                if (t.count == 0) { deleteRecursive(d); continue; }
+                if (t.count == 0 && !customRoot()) { deleteRecursive(d); continue; }
                 try { t.meta.put("series", Urls.seriesKey(t.meta.optString("prefix", ""))); }
                 catch (Exception ignored) { }
                 renameFolder(t, t.title());
@@ -606,6 +644,7 @@ public class MainActivity extends Activity {
     Title findTitle(String url) {
         String series = Urls.seriesKey(url);
         for (Title t : titles) if (series.equals(t.series())) return t;
+        for (Title t : titles) if (t.index.has(Urls.key(url))) return t;
         return null;
     }
 
@@ -613,6 +652,11 @@ public class MainActivity extends Activity {
         Title t = findTitle(url);
         if (t != null) return t;
         String name = pageName(url, info);
+        t = findImported(name);
+        if (t != null) {                 // imported earlier without a web address
+            try { t.meta.put("series", Urls.seriesKey(url)); } catch (Exception ignored) { }
+            return t;
+        }
         t = new Title();
         t.dir = freeDir(name);
         t.dir.mkdirs();
@@ -672,6 +716,17 @@ public class MainActivity extends Activity {
                 return Long.compare(b.meta.optLong("updated", 0), a.meta.optLong("updated", 0));
             }
         });
+        if (!storageOk) {
+            TextView lost = text("Cannot open the storage folder:\n" + libraryRoot()
+                    + "\n\nTap here to allow file access, or choose another folder in Settings.",
+                    14, MUTED, false);
+            lost.setPadding(dp(4), dp(16), dp(4), dp(4));
+            lost.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { requestStorage(); }
+            });
+            listContainer.addView(lost);
+            return;
+        }
         if (titles.isEmpty()) {
             TextView empty = text(
                     "No titles yet.\n\nPaste a title or chapter URL above, or share one "
@@ -920,7 +975,8 @@ public class MainActivity extends Activity {
 
     /** The site's link if it can be opened now, else the nearest saved chapter, else "". */
     String target(String link, int dir) {
-        if (!link.isEmpty() && (pageEntry(cur, link) != null || online())) return link;
+        if (!link.isEmpty() && (pageEntry(cur, link) != null
+                || (online() && !Urls.LOCAL.equals(Urls.host(link))))) return link;
         return nearest(dir);
     }
 
@@ -970,9 +1026,10 @@ public class MainActivity extends Activity {
     /** Returns false, leaving the current page, when the URL cannot be opened now. */
     boolean openUrl(String url, boolean forceLive) {
         if (Urls.parse(url) == null) return false;
-        if (!online()) {
+        if (!storageOk) { toast("Fix the storage folder first"); return false; }
+        if (!online() || Urls.LOCAL.equals(Urls.host(url))) {
             if (pageEntry(findTitle(url), url) == null) {
-                toast("Offline: that page is not downloaded");
+                toast("That page is not downloaded");
                 return false;
             }
             forceLive = false; // Reload while offline shows the saved copy
@@ -1053,7 +1110,7 @@ public class MainActivity extends Activity {
         while (keys.hasNext()) {
             String k = keys.next();
             JSONObject p = cur.index.optJSONObject(k);
-            if (p == null) continue;
+            if (p == null || p.optBoolean("imported")) continue;
             double n = chapterNum(p.optString("chapter", null));
             if (n >= 0 && n < curNum - 1) {
                 new File(cur.dir, p.optString("file")).delete();
@@ -1331,7 +1388,8 @@ public class MainActivity extends Activity {
 
     void ensurePrefetch() {
         if (cur == null || downloading || saving || paused || verifyNeeded
-                || !isChapterUrl(currentUrl) || pagesAhead <= 0) {
+                || !isChapterUrl(currentUrl) || pagesAhead <= 0
+                || Urls.LOCAL.equals(Urls.host(currentUrl))) {
             updateStatus();
             return;
         }
@@ -1582,7 +1640,14 @@ public class MainActivity extends Activity {
         del.setChecked(deleteBehind);
         box.addView(del);
 
-        new AlertDialog.Builder(this)
+        TextView where = text("Storage folder: "
+                + (customRoot() ? libraryRoot().getPath() : "app folder (default)"), 13, MUTED, false);
+        where.setPadding(0, dp(12), 0, dp(6));
+        box.addView(where);
+        Button change = button("Change folder and move files", CARD2, TEXT);
+        box.addView(change);
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Settings")
                 .setView(box)
                 .setPositiveButton("Save", new DialogInterface.OnClickListener() {
@@ -1601,6 +1666,394 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
+        change.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                dialog.dismiss();
+                pickStorageFolder();
+            }
+        });
+    }
+
+    // ------------------------------------------------------ storage access
+
+    boolean hasStorage() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try { // looked up this way so the build also works on an API 23 jar
+                return Boolean.TRUE.equals(
+                        Environment.class.getMethod("isExternalStorageManager").invoke(null));
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE")
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    void requestStorage() {
+        if (Build.VERSION.SDK_INT < 30) {
+            requestPermissions(new String[]{"android.permission.WRITE_EXTERNAL_STORAGE"}, 42);
+            return;
+        }
+        toast("Allow file access for PageAhead, then come back and try again");
+        try {
+            startActivity(new Intent("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            startActivity(new Intent("android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"));
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        if (!busy) { loadLibrary(); refreshLibrary(); }
+    }
+
+    interface FolderCallback { void onPick(File dir); }
+
+    void browse(final File dir, final String title, final FolderCallback cb) {
+        final File top = Environment.getExternalStorageDirectory();
+        final List<File> entries = new ArrayList<File>();
+        List<String> names = new ArrayList<String>();
+        if (!dir.equals(top)) { entries.add(dir.getParentFile()); names.add("\u2191 Up"); }
+        File[] kids = dir.listFiles();
+        if (kids != null) {
+            java.util.Arrays.sort(kids);
+            for (File k : kids) {
+                if (k.isDirectory() && !k.getName().startsWith(".")) {
+                    entries.add(k);
+                    names.add(k.getName());
+                }
+            }
+        }
+        TextView head = text(title + "\n" + dir.getPath(), 14, TEXT, true);
+        head.setPadding(dp(20), dp(16), dp(20), dp(8));
+        new AlertDialog.Builder(this)
+                .setCustomTitle(head)
+                .setItems(names.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int i) {
+                        browse(entries.get(i), title, cb);
+                    }
+                })
+                .setPositiveButton("Use this folder", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { cb.onPick(dir); }
+                })
+                .setNeutralButton("New folder", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { newFolder(dir, title, cb); }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    void newFolder(final File parent, final String title, final FolderCallback cb) {
+        final EditText input = new EditText(this);
+        input.setText("PageAhead");
+        input.setTextColor(TEXT);
+        new AlertDialog.Builder(this)
+                .setTitle("New folder")
+                .setView(input)
+                .setPositiveButton("Create", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        File made = new File(parent,
+                                Urls.folderName(input.getText().toString()));
+                        if (!made.isDirectory() && !made.mkdirs()) toast("Could not create it");
+                        browse(made.isDirectory() ? made : parent, title, cb);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    // ------------------------------------------------------- move and import
+
+    interface Job { String run() throws Exception; }
+
+    /** Runs file work off the screen thread, then reloads the library. */
+    void runJob(String message, final Job job) {
+        busy = true;
+        stopDownload();
+        readerPollToken++;
+        reader.stopLoading();
+        reader.loadUrl("about:blank");
+        cur = null;
+        currentUrl = "";
+        showLibrary();
+        final ProgressDialog wait = ProgressDialog.show(this, null, message, true, false);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        new Thread(new Runnable() {
+            public void run() {
+                String result;
+                try {
+                    result = job.run();
+                } catch (Exception e) {
+                    result = "Failed: " + e.getMessage();
+                }
+                final String shown = result;
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        busy = false;
+                        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                        if (isFinishing() || isDestroyed()) return;
+                        wait.dismiss();
+                        loadLibrary();
+                        refreshLibrary();
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setMessage(shown).setPositiveButton("OK", null).show();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    void pickStorageFolder() {
+        if (!hasStorage()) { requestStorage(); return; }
+        browse(Environment.getExternalStorageDirectory(), "New storage folder", new FolderCallback() {
+            public void onPick(final File dest) { moveLibrary(dest); }
+        });
+    }
+
+    void moveLibrary(final File dest) {
+        final File old = libraryRoot();
+        String from = old.getAbsolutePath() + "/";
+        String to = dest.getAbsolutePath() + "/";
+        if (to.startsWith(from) || from.startsWith(to) && !from.equals(to) && !customRoot()) {
+            toast("Choose a folder outside the current one");
+            return;
+        }
+        if (!storageOk) {   // old folder is unreachable, so there is nothing to move
+            prefs.edit().putString("libraryDir", dest.getAbsolutePath()).commit();
+            loadLibrary();
+            refreshLibrary();
+            return;
+        }
+        final List<File> folders = new ArrayList<File>();
+        for (Title t : titles) folders.add(t.dir);
+        runJob("Moving " + folders.size() + " title folders\u2026", new Job() {
+            public String run() throws Exception {
+                FileOps.moveFolders(folders, dest, new Runnable() {
+                    public void run() { // switch only after every copy is verified
+                        prefs.edit().putString("libraryDir", dest.getAbsolutePath()).commit();
+                    }
+                });
+                return "Moved " + folders.size() + " title folders to\n" + dest.getPath();
+            }
+        });
+    }
+
+    void pickFiles() {
+        if (!storageOk) { toast("Fix the storage folder first"); return; }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(i, PICK_FILES);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != PICK_FILES || result != RESULT_OK || data == null) return;
+        final List<Uri> uris = new ArrayList<Uri>();
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                uris.add(data.getClipData().getItemAt(i).getUri());
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+        askMove(uris.size() + " files selected", new MoveChoice() {
+            public void onChoose(boolean move) { importUris(uris, move); }
+        });
+    }
+
+    interface MoveChoice { void onChoose(boolean move); }
+
+    void askMove(String title, final MoveChoice choice) {
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage("Move removes the originals after they are added. Copy keeps them.")
+                .setPositiveButton("Move", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { choice.onChoose(true); }
+                })
+                .setNeutralButton("Copy", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { choice.onChoose(false); }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    void pickImportFolder() {
+        if (!storageOk) { toast("Fix the storage folder first"); return; }
+        if (!hasStorage()) { requestStorage(); return; }
+        browse(Environment.getExternalStorageDirectory(), "Folder with saved pages",
+                new FolderCallback() {
+            public void onPick(final File dir) {
+                askMove(dir.getName(), new MoveChoice() {
+                    public void onChoose(boolean move) { importFolder(dir, move); }
+                });
+            }
+        });
+    }
+
+    static final int ADDED = 0, DUPLICATE = 1, NOT_PAGE = 2;
+
+    String summary(int[] n, int notRemoved) {
+        return "Added " + n[ADDED] + " pages."
+                + (n[DUPLICATE] > 0 ? "\nAlready in the library (originals kept): " + n[DUPLICATE] : "")
+                + (n[NOT_PAGE] > 0 ? "\nSkipped, not saved web pages or unreadable: " + n[NOT_PAGE] : "")
+                + (notRemoved > 0 ? "\nAdded, but the original could not be removed: " + notRemoved : "");
+    }
+
+    void importFolder(final File dir, final boolean move) {
+        runJob("Adding pages\u2026", new Job() {
+            public String run() throws Exception {
+                File[] files = dir.listFiles();
+                if (files == null) return "Cannot read that folder.";
+                Set<String> known = new HashSet<String>();
+                for (Title t : titles) {
+                    Iterator<String> keys = t.index.keys();
+                    while (keys.hasNext()) {
+                        JSONObject p = t.index.optJSONObject(keys.next());
+                        if (p != null) {
+                            known.add(new File(t.dir, p.optString("file")).getAbsolutePath());
+                        }
+                    }
+                }
+                int[] n = new int[3];
+                int stuck = 0;
+                for (File f : files) {
+                    String name = f.getName();
+                    if (!f.isFile() || name.endsWith(".json") || name.endsWith(".tmp.mht")
+                            || known.contains(f.getAbsolutePath())) continue;
+                    int r;
+                    try { r = importPage(f, name); } catch (Exception e) { r = NOT_PAGE; }
+                    n[r]++;
+                    if (r == ADDED && move && !f.equals(lastDest) && !f.delete()) stuck++;
+                }
+                // Remove the source folder only when nothing is left in it.
+                if (move && !dir.equals(libraryRoot())) dir.delete();
+                return summary(n, stuck);
+            }
+        });
+    }
+
+    void importUris(final List<Uri> uris, final boolean move) {
+        runJob("Adding " + uris.size() + " files\u2026", new Job() {
+            public String run() throws Exception {
+                int[] n = new int[3];
+                int stuck = 0;
+                File tmp = new File(getCacheDir(), "import.tmp");
+                for (Uri uri : uris) {
+                    int r;
+                    try {
+                        FileOps.copy(getContentResolver().openInputStream(uri), tmp);
+                        r = importPage(tmp, displayName(uri));
+                    } catch (Exception e) {
+                        r = NOT_PAGE;
+                    }
+                    n[r]++;
+                    if (r == ADDED && move) {
+                        try {
+                            if (!DocumentsContract.deleteDocument(getContentResolver(), uri)) stuck++;
+                        } catch (Exception e) {
+                            stuck++;
+                        }
+                    }
+                }
+                tmp.delete();
+                return summary(n, stuck);
+            }
+        });
+    }
+
+    String displayName(Uri uri) {
+        Cursor c = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+        try {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+        } finally {
+            if (c != null) c.close();
+        }
+        return "page";
+    }
+
+    Title findImported(String name) {
+        for (Title t : titles) {
+            if (t.series().startsWith(Urls.LOCAL) && Urls.norm(name).equals(Urls.norm(t.title()))) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    File lastDest;
+
+    /** Copies one saved page into its title folder and indexes it. */
+    int importPage(File source, String fileName) throws Exception {
+        lastDest = null;
+        Mhtml page = Mhtml.read(source);
+        if (page == null) return NOT_PAGE;
+        String heading = !page.title.isEmpty() ? page.title
+                : fileName.replaceAll("(?i)\\.(mht|mhtml)$", "").replace('_', ' ');
+        boolean web = page.url.startsWith("http") && Urls.parse(page.url) != null;
+        String chapter = web ? Urls.chapter(page.url) : null;
+        if (chapter == null) chapter = Urls.chapterInTitle(heading);
+        String name = Urls.cleanTitle(heading, web ? page.url : "");
+        if (name.length() < 2) {
+            name = web ? Urls.nameFromKey(Urls.seriesKey(page.url)) : "Imported";
+        }
+        String url = web ? page.url : Urls.localUrl(name, chapter, fileName);
+        String series = Urls.seriesKey(url);
+
+        Title t = findTitle(url);
+        if (t == null) {   // same name: join it unless both have different web addresses
+            for (Title other : titles) {
+                if (Urls.norm(name).equals(Urls.norm(other.title()))
+                        && (!web || other.series().startsWith(Urls.LOCAL))) {
+                    t = other;
+                    break;
+                }
+            }
+        }
+        if (t != null) {
+            if (pageEntry(t, url) != null) return DUPLICATE;
+            if (chapter != null) {
+                for (String k : downloaded(t)) {
+                    if (chapter.equals(t.index.optJSONObject(k).optString("chapter"))) {
+                        return DUPLICATE;
+                    }
+                }
+            }
+            if (web && t.series().startsWith(Urls.LOCAL)) t.meta.put("series", series);
+        }
+        boolean fresh = t == null;
+        if (fresh) {
+            t = new Title();
+            t.dir = freeDir(name);
+            if (!t.dir.mkdirs()) throw new java.io.IOException("Cannot create folder");
+            t.meta.put("series", series);
+            t.meta.put("title", name);
+            t.meta.put("lastUrl", url);
+        }
+        String base = chapter != null ? "chapter-" + chapter
+                : "page-" + Integer.toHexString(Urls.key(url).hashCode());
+        File dest = new File(t.dir, base + ".mht");
+        for (int i = 2; dest.exists() && !dest.equals(source); i++) {
+            dest = new File(t.dir, base + "-" + i + ".mht");
+        }
+        if (!dest.equals(source)) FileOps.copyFile(source, dest);
+        lastDest = dest;
+        JSONObject p = new JSONObject();
+        p.put("file", dest.getName());
+        if (chapter != null) p.put("chapter", chapter);
+        p.put("next", page.next);
+        p.put("prev", page.prev);
+        p.put("imported", true);
+        t.index.put(Urls.key(url), p);
+        recount(t);
+        saveTitle(t);
+        if (fresh) titles.add(t);
+        return ADDED;
     }
 
     // ------------------------------------------------------------ lifecycle
@@ -1629,6 +2082,10 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         handler.post(navTick);
+        if (!busy && !storageOk) {       // back from the permission screen
+            loadLibrary();
+            refreshLibrary();
+        }
     }
 
     @Override

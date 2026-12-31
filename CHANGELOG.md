@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.4.0 — 2026-12-31
+
+Storage folder option and importing saved pages, confirmed working
+on-device. Now MIT-licensed.
+
+- Add files: select several saved pages at once.
+- Add folder: pick a folder; pages in it are grouped by title, subfolders
+  are not scanned.
+- Extensionless saved pages are recognized by content and saved as `.mht`.
+- Move or Copy is chosen on each import; duplicate chapters are skipped and
+  their originals kept.
+- Settings gains "Change folder and move files" to relocate the library
+  (needs enough free space for a second copy during the move).
+- Adds all-files access permission for importing and custom folders.
+
 ## v0.3.0 — 2026-12-31
 
 Downloaded-chapter list and safer offline navigation, confirmed working
